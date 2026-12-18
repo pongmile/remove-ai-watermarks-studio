@@ -210,9 +210,7 @@ def resolve_torch_device(
 
     if norm == "cuda" or norm.startswith("cuda:"):
         if not _cuda_available(torch_mod):
-            raise ValueError(
-                f"Requested device '{raw}' is not available: no working CUDA/ROCm backend detected."
-            )
+            raise ValueError(f"Requested device '{raw}' is not available: no working CUDA/ROCm backend detected.")
         return norm, ("rocm" if _is_rocm(torch_mod) else "cuda")
 
     if norm == "rocm" or norm.startswith("rocm:"):
@@ -225,9 +223,7 @@ def resolve_torch_device(
 
     if norm == "xpu" or norm.startswith("xpu:"):
         if not _xpu_available(torch_mod):
-            raise ValueError(
-                f"Requested device '{raw}' is not available: no working Intel Arc XPU backend detected."
-            )
+            raise ValueError(f"Requested device '{raw}' is not available: no working Intel Arc XPU backend detected.")
         return norm, "xpu"
 
     if norm == "mps":
@@ -243,9 +239,7 @@ def resolve_torch_device(
             )
         return dml_dev, "dml"
 
-    raise ValueError(
-        f"Unsupported device '{raw}'. Use one of: auto, cuda, rocm, xpu, mps, dml, cpu."
-    )
+    raise ValueError(f"Unsupported device '{raw}'. Use one of: auto, cuda, rocm, xpu, mps, dml, cpu.")
 
 
 def is_bf16_supported(device_kind: str, *, torch_module: Any = None) -> bool:

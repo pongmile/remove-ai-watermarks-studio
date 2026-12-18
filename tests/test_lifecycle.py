@@ -134,7 +134,7 @@ def test_lifecycle_config_toggle(monkeypatch) -> None:
     saved: dict[str, object] = {}
     monkeypatch.setenv("RAIW_AUTO_SHUTDOWN", "1")
     monkeypatch.setattr(model_status, "load_settings", lambda: dict(saved))
-    monkeypatch.setattr(model_status, "save_settings", lambda d: (saved.update(d) or dict(saved)))
+    monkeypatch.setattr(model_status, "save_settings", lambda d: saved.update(d) or dict(saved))
 
     client = TestClient(server.app)
     r_off = client.post("/lifecycle/config", data={"auto_shutdown_on_close": "false"}, headers=HEADERS)

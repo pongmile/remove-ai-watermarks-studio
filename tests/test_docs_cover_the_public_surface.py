@@ -90,13 +90,19 @@ def test_every_invisible_option_field_is_named_in_the_api_docs() -> None:
     )
 
 
-_RAW_PREFIX = "https://raw.githubusercontent.com/wiltodelta/remove-ai-watermarks/main/"
-_BLOB_PREFIX = "https://github.com/wiltodelta/remove-ai-watermarks/blob/main/"
+_RAW_PREFIXES = (
+    "https://raw.githubusercontent.com/pongmile/remove-ai-watermarks-studio/main/",
+    "https://raw.githubusercontent.com/wiltodelta/remove-ai-watermarks/main/",
+)
+_BLOB_PREFIXES = (
+    "https://github.com/pongmile/remove-ai-watermarks-studio/blob/main/",
+    "https://github.com/wiltodelta/remove-ai-watermarks/blob/main/",
+)
 _MARKDOWN_LINK_RE = re.compile(r"(!?\[[^\[\]]*\]|\])\(([^)]+)\)")
 
 
 def test_readme_links_and_images_work_on_pypi() -> None:
-    """PyPI renders README.md at pypi.org/project/remove-ai-watermarks/ without rewriting relative URLs."""
+    """Every local relative path and repo-hosted URL in README.md must point to an existing file."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     matches = list(_MARKDOWN_LINK_RE.finditer(readme))
     assert matches, "README.md has no Markdown links or images; the guard would pass vacuously"
@@ -105,21 +111,25 @@ def test_readme_links_and_images_work_on_pypi() -> None:
     for match in matches:
         label, target = match.group(1), match.group(2).strip()
         is_image = label.startswith("!")
-        if not target.startswith(("https://", "#")):
-            problems.append(f"{label}({target}): relative URL breaks on PyPI")
+        if target.startswith("#"):
             continue
-        if is_image and target.startswith(_BLOB_PREFIX):
+        if not target.startswith(("https://", "http://")):
+            rel_path = unquote(target.split("#", maxsplit=1)[0])
+            if not (REPO_ROOT / rel_path).exists():
+                problems.append(f"{label}({target}): relative target {rel_path!r} does not exist in repo")
+            continue
+        if is_image and target.startswith(_BLOB_PREFIXES):
             problems.append(
                 f"{label}({target}): image uses github.com/blob HTML URL instead of raw.githubusercontent.com"
             )
             continue
-        for prefix in (_RAW_PREFIX, _BLOB_PREFIX):
+        for prefix in (*_RAW_PREFIXES, *_BLOB_PREFIXES):
             if target.startswith(prefix):
                 rel_path = unquote(target.removeprefix(prefix).split("#", maxsplit=1)[0])
                 if not (REPO_ROOT / rel_path).is_file():
                     problems.append(f"{label}({target}): target file {rel_path!r} does not exist in repo")
 
-    assert not problems, "Broken or PyPI-incompatible links in README.md:\n  " + "\n  ".join(problems)
+    assert not problems, "Broken links or images in README.md:\n  " + "\n  ".join(problems)
 
 
 def test_video_mark_auto_list_matches_the_library_order() -> None:

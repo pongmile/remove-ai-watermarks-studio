@@ -315,8 +315,7 @@ PROFILE_META: dict[str, dict[str, Any]] = {
         "short": "Qwen-2.1 (7B) + Fidelity",
         "badge": "Smarter · 7B Fidelity",
         "desc": (
-            "New 7B model (~16 GB lighter than 20B Qwen-2512) with 64-ch texture-fix VAE "
-            "& guarded LPIPS/MSE alignment."
+            "New 7B model (~16 GB lighter than 20B Qwen-2512) with 64-ch texture-fix VAE & guarded LPIPS/MSE alignment."
         ),
         "min_vram_gb": 12,
         "license": "Non-commercial (Qwen Research)",

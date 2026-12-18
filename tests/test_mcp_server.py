@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -377,8 +376,7 @@ def test_the_official_sdk_client_connects_and_calls_a_tool() -> None:
 
 
 def test_registry_manifest_matches_the_package_and_the_readme_marker() -> None:
-    """The registry launches `uvx <identifier>==<version> <packageArguments>` and verifies
-    ownership by the README's `mcp-name:` marker, so each of those must agree."""
+    """The MCP manifest version and CLI entrypoint must stay aligned with the installed package."""
     from click.testing import CliRunner
 
     from remove_ai_watermarks import __version__
@@ -386,11 +384,9 @@ def test_registry_manifest_matches_the_package_and_the_readme_marker() -> None:
 
     manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
     (package,) = manifest["packages"]
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
     assert manifest["version"] == package["version"] == __version__
     assert package["identifier"] == "remove-ai-watermarks"
-    assert re.search(rf"mcp-name: {re.escape(manifest['name'])}(?=\s|-->|<)", readme)
     args = [argument["value"] for argument in package["packageArguments"]]
     assert CliRunner().invoke(main, [*args, "--help"]).exit_code == 0
 

@@ -265,6 +265,7 @@ onnx-cuda = [
     "onnxruntime-gpu>=1.19.0",
 ]
 dev = [
+    "remove-ai-watermarks[studio]",
     "remove-ai-watermarks[video]",
     "remove-ai-watermarks[detect]",
     # API transport tests exercise the actual packaged language checker.

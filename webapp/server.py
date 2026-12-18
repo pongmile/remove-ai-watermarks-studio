@@ -780,7 +780,7 @@ def _content_disposition(filename: str, inline: bool = False) -> str:
     ascii_fallback = re.sub(r"[^A-Za-z0-9._ -]+", "_", filename).strip() or "cleaned_file"
     ascii_fallback = ascii_fallback.replace('"', "")
     encoded = urllib.parse.quote(filename, safe="")
-    return f'{disp}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+    return f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
 def _parse_bool(raw: str | bool | None, default: bool = False) -> bool:
@@ -2353,8 +2353,7 @@ def inspect_media(
             rec_mode = "quick"
             rec_pipeline = None
             rec_reason = (
-                "No local watermark or metadata signals detected "
-                "(stripped images may still carry invisible marks)."
+                "No local watermark or metadata signals detected (stripped images may still carry invisible marks)."
             )
 
         return {
