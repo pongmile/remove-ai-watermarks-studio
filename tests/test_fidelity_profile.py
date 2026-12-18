@@ -25,9 +25,10 @@ from remove_ai_watermarks.invisible_engine import InvisibleEngine
 @pytest.fixture
 def removal_runtime(monkeypatch):
     """Exercise model-free routing without requiring the optional GPU stack."""
-    from remove_ai_watermarks._internal import watermark_remover
+    from remove_ai_watermarks._internal import accelerator, watermark_remover
 
     monkeypatch.setattr(watermark_remover, "_HAS_REMOVAL_MODULES", True)
+    monkeypatch.setattr(accelerator, "_cuda_available", lambda _torch_mod: True)
 
 
 def pipeline(**kwargs):
