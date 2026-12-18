@@ -346,7 +346,7 @@ exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "scripts"]
+pythonpath = [".", "src", "scripts"]
 addopts = "-v --tb=short"
 
 [tool.ruff]

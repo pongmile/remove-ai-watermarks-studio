@@ -105,8 +105,8 @@ def get_device() -> str:
     if kind == "cpu" and _has_nvidia_gpu():
         logger.warning(
             "NVIDIA GPU detected, but the installed PyTorch build (torch %s, CUDA %s) has no working CUDA backend",
-            torch.__version__,  # type: ignore[union-attr]
-            torch.version.cuda,  # type: ignore[union-attr]
+            getattr(torch, "__version__", "unknown"),
+            getattr(getattr(torch, "version", None), "cuda", None),
         )
     return kind
 

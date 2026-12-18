@@ -33,74 +33,74 @@ from remove_ai_watermarks._internal.watermark_remover import get_device, is_wate
 
 
 class TestDeviceDetection:
-    """get_device() is binary: CUDA, or the "cpu" that names its absence."""
+    """get_device() selects the fastest working accelerator or falls back to 'cpu'."""
 
     def test_answer_is_cuda_or_cpu(self):
-        """No mps/xpu answer exists. Both would travel one frame to the same refusal.
-
-        Reporting them anyway cost a device probe each and let a caller believe the
-        library had an Apple-silicon or Intel-GPU path that it does not.
-        """
-        assert get_device() in ("cpu", "cuda")
+        assert get_device() in ("cpu", "cuda", "xpu", "mps", "dml")
 
     @patch("remove_ai_watermarks._internal.watermark_remover._HAS_TORCH", False)
     def test_no_torch_returns_cpu(self):
         assert get_device() == "cpu"
 
     def test_working_cuda_is_selected_and_probed(self):
-        """A reported CUDA device is smoke-tested before it is returned.
-
-        torch.cuda.is_available() can be True on a build whose CUDA backend then
-        raises on the first real op; without the probe that surfaced much later.
-        """
+        """A reported CUDA device is smoke-tested before it is returned."""
         fake_torch = MagicMock()
         fake_torch.cuda.is_available.return_value = True
+        fake_torch.version.hip = None
         with patch("remove_ai_watermarks._internal.watermark_remover.torch", fake_torch):
             assert get_device() == "cuda"
         fake_torch.tensor.assert_called_with([1.0], device="cuda")
 
     def test_broken_cuda_backend_falls_back_to_cpu(self):
         fake_torch = MagicMock()
+        fake_torch.__version__ = "2.11.0+cu128"
+        fake_torch.version.cuda = "12.8"
         fake_torch.cuda.is_available.return_value = True
+        fake_torch.xpu.is_available.return_value = False
+        fake_torch.backends.mps.is_available.return_value = False
         fake_torch.tensor.side_effect = RuntimeError("no kernel image")
-        with patch("remove_ai_watermarks._internal.watermark_remover.torch", fake_torch):
+        with (
+            patch("remove_ai_watermarks._internal.watermark_remover.torch", fake_torch),
+            patch("remove_ai_watermarks._internal.accelerator._import_torch_directml", return_value=None),
+        ):
             assert get_device() == "cpu"
 
     def test_non_cuda_devices_are_refused_at_construction(self):
-        """CUDA is a precondition of the object, not of the run.
-
-        Both remaining profiles raise on any other device, so accepting cpu/mps/xpu
-        here only defers a guaranteed failure to model-load time - several layers down,
-        after the dependency check and the pipeline import, under a message naming
-        whichever profile the internal pipeline happens to be.
-
-        Deliberately NOT gated on the diffusion stack. It used to be, and since no CI
-        job installs diffusers or diffsynth (the dev extra pulls torch only, via
-        invisible-watermark) the guard skipped in every environment it ran in --
-        including the maintainer's. The refusal fires before any torch attribute is
-        touched, so faking the dependency probe is enough to reach it.
-        """
+        """DiffSynth profiles (qwen-zimage / qwen21-zimage) fail fast on unsupported devices."""
         from remove_ai_watermarks._internal import watermark_remover as module
 
-        with patch.object(module, "is_watermark_removal_available", return_value=True):
-            for device in ("cpu", "mps", "xpu"):
-                with pytest.raises(ValueError, match="CUDA-only"):
-                    module.WatermarkRemover(device=device)
-
-    def test_the_refusal_names_the_resolved_device_not_a_bare_none(self):
-        """``device=None`` on a CUDA-less host must report "cpu", not "None".
-
-        The message used to interpolate the raw argument, so the common auto-detect
-        path told the user that ``'None'`` cannot run the removal.
-        """
-        from remove_ai_watermarks._internal import watermark_remover as module
+        fake_torch = MagicMock()
+        fake_torch.cuda.is_available.return_value = False
+        fake_torch.xpu.is_available.return_value = False
+        fake_torch.backends.mps.is_available.return_value = True
+        fake_torch.float32 = "float32"
+        fake_torch.float16 = "float16"
 
         with (
             patch.object(module, "is_watermark_removal_available", return_value=True),
-            patch.object(module, "get_device", return_value="cpu"),
-            pytest.raises(ValueError, match="'cpu' cannot run it"),
+            patch.object(module, "torch", fake_torch),
+            patch("remove_ai_watermarks._internal.accelerator._import_torch_directml", return_value=None),
         ):
-            module.WatermarkRemover(device=None)
+            for device in ("cpu", "mps"):
+                with pytest.raises(ValueError, match="requires CUDA, ROCm, or Intel XPU"):
+                    module.WatermarkRemover(device=device, pipeline="qwen-zimage")
+
+    def test_the_refusal_names_the_resolved_device_not_a_bare_none(self):
+        """``device=None`` on a CPU-only host reports 'cpu' (not 'None') for DiffSynth profiles."""
+        from remove_ai_watermarks._internal import watermark_remover as module
+
+        fake_torch = MagicMock()
+        fake_torch.cuda.is_available.return_value = False
+        fake_torch.xpu.is_available.return_value = False
+        fake_torch.backends.mps.is_available.return_value = False
+
+        with (
+            patch.object(module, "is_watermark_removal_available", return_value=True),
+            patch.object(module, "torch", fake_torch),
+            patch("remove_ai_watermarks._internal.accelerator._import_torch_directml", return_value=None),
+            pytest.raises(ValueError, match="not available on 'cpu'"),
+        ):
+            module.WatermarkRemover(device=None, pipeline="qwen-zimage")
 
     def test_a_cuda_remover_picks_the_profile_dtype(self):
         """The dtype half still needs real torch, so it keeps its skip."""
