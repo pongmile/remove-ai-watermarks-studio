@@ -48,6 +48,7 @@ _SIZE: dict[str, tuple[int, int]] = {
     "liblib_pill": (1152, 1536),
     "samsung": (2048, 1536),
     "jimeng_pill": (1152, 1536),
+    "genspark": (1152, 1536),
 }
 
 
@@ -85,6 +86,33 @@ def _composite_light(base: np.ndarray, alpha: np.ndarray, x: int, y: int, streng
     a3 = alpha[:, :, None] if alpha.ndim == 2 else alpha
     out[y : y + h, x : x + w] = np.clip(roi * (1 - a3) + strength * a3, 0, 255).astype(np.uint8)
     return out
+
+
+def composite_higgsfield_mark(
+    base: np.ndarray,
+    alpha: np.ndarray,
+    x: int,
+    y: int,
+    strength: float = 248.0,
+) -> np.ndarray:
+    """Composite the white italic HIGGSFIELD wordmark plus slanted neon-lime AI badge."""
+    gh, gw = alpha.shape[:2]
+    out = base.copy()
+    roi = out[y : y + gh, x : x + gw].astype(np.float32)
+    fg = np.full((gh, gw, 3), strength, np.float32)
+    fg[:, int(gw * 0.79) :] = (20.0, 250.0, 215.0)
+    a3 = np.clip(alpha, 0.0, 1.0)[:, :, None]
+    out[y : y + gh, x : x + gw] = np.clip(roi * (1.0 - a3) + fg * a3, 0, 255).astype(np.uint8)
+    return out
+
+
+def higgsfield_video_box(w: int, h: int, tmpl_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Return ``(x, y, tw, th)`` for the free-tier bottom-right HIGGSFIELD AI video mark."""
+    short = min(w, h)
+    tw = max(48, round(short * 0.2935))
+    th = max(10, round(tmpl_shape[0] * tw / tmpl_shape[1]))
+    rx, ry = round(short * 0.0225), round(short * 0.0322)
+    return w - tw - rx, h - th - ry, tw, th
 
 
 def _stamp_text_mark(
@@ -128,17 +156,23 @@ def _stamp_text_mark(
     # corner side (never centered).
     if cfg.corner in ("br", "tr"):
         x = loc.x + loc.w - gw
-    elif cfg.corner == "bc":
+    elif cfg.corner == "bc" or key == "genspark":
         x = loc.x + (loc.w - gw) // 2
     else:  # bl, tl: flush left
         x = loc.x
-    y = loc.y if cfg.corner in ("tl", "tr") else loc.y + loc.h - gh
+    if cfg.corner in ("tl", "tr"):
+        y = loc.y
+    elif key == "genspark":
+        y = loc.y + (loc.h - gh) // 2
+    else:
+        y = loc.y + loc.h - gh
     x, y = max(0, x), max(0, y)
     if x + gw > w or y + gh > h:
         return None
     at = _glyph_asset(f"{key}_alpha.png")
-    alpha = cv2.resize(at, (gw, gh))
-    alpha = alpha * alpha_mult
+    alpha = cv2.resize(at, (gw, gh)) * alpha_mult
+    if key == "higgsfield":
+        return composite_higgsfield_mark(base, alpha, x, y, _DEFAULT_STRENGTH), (x, y, gw, gh)
     return _composite_light(base, alpha, x, y, _STRENGTH.get(key, _DEFAULT_STRENGTH)), (x, y, gw, gh)
 
 
@@ -206,6 +240,57 @@ def _stamp_liblib_pill(
     )
 
 
+def _stamp_dreamina_badge(
+    base: np.ndarray, *, size_mult: float = 1.0, alpha_mult: float = 1.0, video: bool = False
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Composite Dreamina's top-left rounded-box italic AI badge.
+
+    The image badge scales with the width and the video badge with the short side.
+    """
+    from remove_ai_watermarks.video_visible import _template_sources
+
+    tmpl = _template_sources()["dreamina"]
+    h, w = base.shape[:2]
+    short = min(w, h) if video else w
+    th = max(12, round(short * 0.038 * size_mult))
+    tw = max(14, round(tmpl.shape[1] * th / tmpl.shape[0]))
+    x = y = round(short * 0.0185)
+    alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0 * alpha_mult
+    return _composite_light(base, alpha, x, y, 250), (x, y, tw, th)
+
+
+def _stamp_tiktok_pill(
+    base: np.ndarray, *, size_mult: float = 1.0, alpha_mult: float = 1.0
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Composite TikTok's bottom-left grey pill with white AI-generated text."""
+    from remove_ai_watermarks.video_visible import _template_sources
+
+    tmpl = _template_sources()["tiktok_ai"]
+    h, w = base.shape[:2]
+    pw = max(36, round(w * 0.18 * size_mult))
+    tw = max(28, round(pw * 0.84))
+    th = max(10, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+    pad_x = max(3, round((pw - tw) * 0.5))
+    pad_y = max(3, round(th * 0.48))
+    bw, bh = tw + 2 * pad_x, th + 2 * pad_y
+    bx, by = round(w * 0.032), h - bh - round(h * 0.020)
+    out = base.copy()
+    roi = out[by : by + bh, bx : bx + bw].astype(np.float32)
+    shade = 0.55 * alpha_mult
+    out[by : by + bh, bx : bx + bw] = np.clip(roi * (1 - shade) + 32.0 * shade, 0, 255).astype(np.uint8)
+    txt_alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0 * alpha_mult
+    return _composite_light(out, txt_alpha, bx + pad_x, by + pad_y, 248), (bx, by, bw, bh)
+
+
+_STAMPERS = {
+    "gemini": _stamp_gemini,
+    "jimeng_pill": _stamp_pill,
+    "liblib_pill": _stamp_liblib_pill,
+    "dreamina": _stamp_dreamina_badge,
+    "tiktok_ai": _stamp_tiktok_pill,
+}
+
+
 def stamp_image_mark(
     key: str,
     base: np.ndarray,
@@ -214,12 +299,9 @@ def stamp_image_mark(
     alpha_mult: float = 1.0,
 ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
     """Composite one image mark using the gallery's verified forward model."""
-    if key == "gemini":
-        return _stamp_gemini(base, size_mult=size_mult, alpha_mult=alpha_mult)
-    if key == "jimeng_pill":
-        return _stamp_pill(base, size_mult=size_mult, alpha_mult=alpha_mult)
-    if key == "liblib_pill":
-        return _stamp_liblib_pill(base, size_mult=size_mult, alpha_mult=alpha_mult)
+    stamp = _STAMPERS.get(key)
+    if stamp is not None:
+        return stamp(base, size_mult=size_mult, alpha_mult=alpha_mult)
     return _stamp_text_mark(key, base, size_mult=size_mult, alpha_mult=alpha_mult)
 
 
@@ -275,11 +357,7 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         x, y = w - tw - int(0.045 * w), h - th - int(0.045 * h)
         return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
     elif key == "dreamina":
-        tmpl = templates["dreamina"]
-        th = max(12, round(short * 0.038))
-        tw = max(14, round(tmpl.shape[1] * th / tmpl.shape[0]))
-        x, y = round(short * 0.0185), round(short * 0.0185)
-        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
+        return _stamp_dreamina_badge(base, video=True)[0]
     elif key == "seedance":
         tmpl, scale, x, y = templates["seedance"], 0.095, int(w * 0.74), int(h * 0.80)
     elif key == "doubao":
@@ -352,6 +430,47 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         roi = out[y : y + ph, x : x + pw].astype(np.float32)
         out[y : y + ph, x : x + pw] = np.clip(roi * 0.08 + target * 0.92, 0, 255).astype(np.uint8)
         return out
+    elif key == "pixverse":
+        tmpl = templates["pixverse"]
+        th = max(10, round(short * 0.035))
+        tw = max(20, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(w * 0.035), round(h * 0.038)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 248)
+    elif key == "luma":
+        tmpl = templates["luma"]
+        th = max(18, round(h * 0.110))
+        tw = max(40, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = round(w * 0.058), round(h * 0.040)
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.42
+        return _composite_light(base, alpha, x, y, 245)
+    elif key == "heygen":
+        tmpl = templates["heygen"]
+        tw = max(32, round(w * 0.22))
+        th = max(18, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = w - tw - round(w * 0.055), h - th - round(h * 0.025)
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.75
+        return _composite_light(base, alpha, x, y, 245)
+    elif key == "sync_labs":
+        tmpl = templates["sync_labs"]
+        th = max(10, round(short * 0.044))
+        tw = max(24, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = round(w * 0.040), round(h * 0.055)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 248)
+    elif key == "tiktok_ai":
+        return _stamp_tiktok_pill(base)[0]
+    elif key == "runway":
+        tmpl = templates["runway"]
+        th = max(10, round(short * 0.0285))
+        tw = max(36, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        margin = round(short * 0.0417)
+        x, y = w - tw - margin, h - th - margin
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.85
+        return _composite_light(base, alpha, x, y, 248)
+    elif key == "higgsfield":
+        tmpl = templates["higgsfield"]
+        x, y, tw, th = higgsfield_video_box(w, h, tmpl.shape)
+        alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0
+        return composite_higgsfield_mark(base, alpha, x, y, 248.0)
     elif key == "generic_ai_label":
         tmpl = templates["generic_ai_label"]
         tw = max(24, round(w * 0.172))

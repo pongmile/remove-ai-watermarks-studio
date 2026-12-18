@@ -357,6 +357,74 @@ def test_span_protected_regeneration_locks_technical_spans_verbatim(tmp_path: Pa
         assert locked_literal in res2.cleaned_text
 
 
+@pytest.mark.parametrize(
+    ("source", "cluster_rewrite", "fallback", "expected"),
+    [
+        pytest.param(
+            "- Bueno et al., British Journal of Nutrition.",
+            "[[RAIW_SPAN_0]]Bueno et al., British Journal of Nutrition.",
+            {"Bueno et al., British Journal of Nutrition.": "Bueno and colleagues, British Journal of Nutrition."},
+            "- Bueno et al., British Journal of Nutrition.",
+            id="marker-stays-first",
+        ),
+        pytest.param(
+            "- Bueno et al., British Journal of Nutrition.",
+            "Bueno et al., British [[RAIW_SPAN_0]] of Journal of Nutrition.",
+            {"Bueno et al., British Journal of Nutrition.": "Bueno and colleagues, British Journal of Nutrition."},
+            "- Bueno and colleagues, British Journal of Nutrition.",
+            id="marker-moved-inside-falls-back",
+        ),
+        pytest.param(
+            "Compare `alpha` with `beta`.",
+            "Compare [[RAIW_SPAN_1]] with [[RAIW_SPAN_0]].",
+            {"Compare": "Contrast", "with": "against"},
+            "Contrast `alpha` against `beta`.",
+            id="reordered-placeholders-fall-back",
+        ),
+        pytest.param(
+            "Check `alpha`",
+            "[[RAIW_SPAN_0]] is checked",
+            {"Check": "Inspect"},
+            "Inspect `alpha`",
+            id="closing-placeholder-unanchored-falls-back",
+        ),
+        pytest.param(
+            "Compare `alpha` now.",
+            "Contrast [[[RAIW_SPAN_0]] now.",
+            {},
+            "Contrast `alpha` now.",
+            id="stray-opening-bracket-repaired",
+        ),
+        pytest.param(
+            "Compare `alpha` now.",
+            "Contrast [[[RAIW_SPAN_0]]] now.",
+            {},
+            "Contrast `alpha` now.",
+            id="stray-bracket-pair-repaired",
+        ),
+        pytest.param(
+            "Compare [`alpha`] now.",
+            "Contrast [[[RAIW_SPAN_0]]] today.",
+            {},
+            "Contrast [`alpha`] today.",
+            id="source-brackets-kept",
+        ),
+    ],
+)
+def test_paragraph_cluster_keeps_placeholder_layout(
+    source: str, cluster_rewrite: str, fallback: dict[str, str], expected: str
+) -> None:
+    """Reordered, unanchored or bracketed placeholders fall back to per-span rewriting."""
+    cluster = split_protected_text_spans(source)
+
+    def rewriter(passage: str) -> str:
+        if "[[RAIW_SPAN_0]]" in passage:
+            return cluster_rewrite
+        return fallback.get(passage, passage)
+
+    assert text_module._rewrite_paragraph_cluster(cluster, rewriter)[0] == expected
+
+
 def test_keyed_statistical_watermark_scorers_detect_and_clear_after_regeneration() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -692,3 +760,50 @@ def test_verify_text_rewrite_facts_and_textgrain_textseal2_scorers() -> None:
     ts2_pos = score_textseal2_text(watermarked_ts2, secret_key)
     assert ts2_pos.detected is True
     assert ts2_pos.z_score > 5.0
+
+
+def test_default_rewriter_model_and_thinking_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default local rewriter uses RAIW 9B and disables Qwen3.5 thinking mode."""
+    import torch
+
+    import remove_ai_watermarks.text as text_mod
+
+    assert text_mod.DEFAULT_TEXT_REWRITER_MODEL == "wiltodelta/raiw-text-rewriter-12b"
+
+    template_calls: list[dict[str, object]] = []
+
+    class _FakeTokenizer:
+        chat_template = "chatml"
+        eos_token_id = 2
+
+        def apply_chat_template(self, messages: list[dict[str, str]], **kwargs: object) -> str:
+            template_calls.append(dict(kwargs))
+            return f"PROMPT:{messages[-1]['content']}"
+
+        def __call__(self, prompt: str, **_kwargs: object) -> object:
+            class _Batch(dict[str, object]):
+                def to(self, _device: str) -> _Batch:
+                    return self
+
+            return _Batch({"input_ids": torch.tensor([[10, 11, 12]])})
+
+        def decode(self, _tokens: object, skip_special_tokens: bool = True) -> str:
+            assert skip_special_tokens is True
+            return "The fresh release keeps 42 items intact with natural wording."
+
+    class _FakeModel:
+        generation_config = None
+
+        def generate(self, **kwargs: object) -> object:
+            assert int(str(kwargs["max_new_tokens"])) >= 64
+            return torch.tensor([[10, 11, 12, 20, 21, 2]])
+
+    monkeypatch.setattr(
+        text_mod,
+        "_load_local_rewriter_runtime",
+        lambda _model_id, _device: (_FakeTokenizer(), _FakeModel(), "cpu"),
+    )
+    rewriter = text_mod._build_local_lm_rewriter()
+    out = rewriter("This release keeps 42 items intact with stiff phrasing.")
+    assert "42" in out
+    assert template_calls == [{"tokenize": False, "add_generation_prompt": True, "enable_thinking": False}]

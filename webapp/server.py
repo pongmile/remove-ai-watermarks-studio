@@ -1,4 +1,4 @@
-"""Local web app backend for remove-ai-watermarks (v0.66+).
+"""Local web app backend for remove-ai-watermarks (v0.94+).
 
 FastAPI server wrapping the installed ``remove-ai-watermarks`` library:
   * Image Clean:
@@ -16,11 +16,11 @@ FastAPI server wrapping the installed ``remove-ai-watermarks`` library:
         stripping metadata.
   * Inspect & AI Detect:
       - Single-decode parallel provenance report (C2PA, EXIF, XMP, TC260, visible marks,
-        SynthID provenance) + Source Classify v8 (10-provider + model version + synthetic
+        SynthID provenance) + Source Classify v12 (10-provider + model version + synthetic
         detection from pixels alone). Works on images and videos.
   * Video Clean:
-      - 18 registered visible video marks (Sora 2, Veo, Seedance, Kling, Hailuo,
-        Doubao, Dola, Vidu, Wan...) + verified lossless metadata strip + opt-in invisible
+      - 25 registered visible video marks (Sora 2, Veo, Seedance, Kling, Hailuo,
+        Runway, Luma, PixVerse, Doubao, Dola, Vidu, Wan...) + verified lossless metadata strip + opt-in invisible
         video regeneration (Auto / SynthID / Seedance / Wan 2.1).
   * Model & Storage Manager:
       - Live download / pause / re-check / folder setting / safe weight cleanup
@@ -645,6 +645,9 @@ _VALID_VENDORS = ("google", "openai", "microsoft", "meta")
 _VALID_VIDEO_INVISIBLE_PROFILES = (
     "auto",
     "synthid",
+    "seedance",
+    "wan21-synthid",
+    "wan21-seedance",
     "seedance-experimental",
     "wan21-synthid-experimental",
     "wan21-seedance-experimental",

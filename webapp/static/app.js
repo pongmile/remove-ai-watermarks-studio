@@ -135,7 +135,7 @@ const I18N = {
     copyBtn: 'Copy',
     keepErasing: 'Keep Erasing on Result',
     inspectDropTitle: 'Drop an image or video, click, or Ctrl+V paste to inspect',
-    inspectDropSub: 'Checks C2PA, EXIF, TC260, visible watermarks (with overlay) + Source Classify v8',
+    inspectDropSub: 'Checks C2PA, EXIF, TC260, visible watermarks (with overlay) + Source Classify v12',
     vidQuick: 'Visible + Metadata',
     vidQuickDesc: 'Auto-removes Sora 2, Veo, Seedance, Kling, Hailuo, Doubao, Vidu, Wan & more.',
     vidMetaDesc: 'Strips TC260, C2PA & vendor metadata without re-encoding video or audio.',
@@ -143,7 +143,7 @@ const I18N = {
     vidDeepDesc: 'Visible + metadata + invisible pixel regeneration (SynthID / Seedance / Wan 2.1).',
     vidDropTitle: 'Drag & drop videos here or click to browse',
     vidDropSub: 'MP4, MOV, M4V, WebM, MKV, AVI, FLV — bundled FFmpeg ready',
-    vidModeNoteText: '18 registered video marks + optical-flow temporal smoothing',
+    vidModeNoteText: '25 registered video marks + optical-flow temporal smoothing',
     vidMarkLabel: 'Visible Mark',
     vidInvLabel: 'Invisible Profile',
     temporalSmooth: 'Temporal smoothing',
@@ -315,15 +315,15 @@ const I18N = {
     copyBtn: 'คัดลอกรูป',
     keepErasing: 'ลบต่อบนภาพผลลัพธ์',
     inspectDropTitle: 'วางรูปหรือวิดีโอ คลิก หรือกด Ctrl+V เพื่อตรวจสอบลายน้ำและ AI',
-    inspectDropSub: 'ตรวจ C2PA, EXIF, TC260, ลายน้ำที่มองเห็น (พร้อมกรอบตำแหน่ง) + Source Classify v8',
+    inspectDropSub: 'ตรวจ C2PA, EXIF, TC260, ลายน้ำที่มองเห็น (พร้อมกรอบตำแหน่ง) + Source Classify v12',
     vidQuick: 'ลบลายน้ำ + เมทาดาทา',
-    vidQuickDesc: 'ลบลายน้ำวิดีโออัตโนมัติ 18 ค่าย (Sora 2, Veo, Seedance, Kling, Hailuo, Vidu ฯลฯ)',
+    vidQuickDesc: 'ลบลายน้ำวิดีโออัตโนมัติ 25 ค่าย (Sora 2, Veo, Runway, Luma, Kling, Seedance, Hailuo ฯลฯ)',
     vidMetaDesc: 'ลบ TC260, C2PA และเมทาดาทา AI ทันทีโดยไม่เข้ารหัสวิดีโอใหม่',
     vidDeep: 'ลบวิดีโอเชิงลึก',
     vidDeepDesc: 'ลบลายน้ำ + เมทาดาทา + ลบลายน้ำซ่อนในเฟรมด้วย GPU (SynthID / Seedance / Wan 2.1)',
     vidDropTitle: 'ลากวิดีโอมาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์',
     vidDropSub: 'รองรับ MP4, MOV, M4V, WebM, MKV, AVI, FLV — พร้อม FFmpeg ในตัว',
-    vidModeNoteText: 'รองรับลายน้ำวิดีโอ 18 ค่าย + เกลี่ยเฟรมต่อเนื่องด้วย Optical Flow',
+    vidModeNoteText: 'รองรับลายน้ำวิดีโอ 25 ค่าย + เกลี่ยเฟรมต่อเนื่องด้วย Optical Flow',
     vidMarkLabel: 'ชนิดลายน้ำ',
     vidInvLabel: 'โปรไฟล์ลบซ่อน',
     temporalSmooth: 'เกลี่ยเฟรมต่อเนื่อง',
@@ -2550,7 +2550,7 @@ async function runInspect(file) {
           `<div class="inspect-img-wrap"><img id="inspectPreviewImg" src="${inspectPreviewUrl}" alt="" /><div class="scan-shimmer"></div></div>` +
           `<div class="note flush" style="text-align:center;">${esc(file.name)} · ${fmtSize(file.size)}</div>` +
         `</div>` +
-        `<div class="card"><div class="kpi-title">Scanning…</div><p class="note flush">Running single-decode provenance, visible mark detectors &amp; Source Classify v8…</p></div>` +
+        `<div class="card"><div class="kpi-title">Scanning…</div><p class="note flush">Running single-decode provenance, visible mark detectors &amp; Source Classify v12…</p></div>` +
       `</div>`;
     const pImg = $('inspectPreviewImg');
     pImg.addEventListener('error', () => { ensureInspectFallback(file, mySeq); }, { once: true });
@@ -2633,7 +2633,7 @@ function renderInspectResult(d, file, mySeq = inspectSeq) {
     ? `<svg class="inspect-svg" viewBox="0 0 ${dims[0]} ${dims[1]}" preserveAspectRatio="xMidYMid meet">${svgBoxes}</svg>`
     : '';
 
-  let scHtml = `<div class="note flush">Source Classify v8 unavailable.</div>`;
+  let scHtml = `<div class="note flush">Source Classify v12 unavailable.</div>`;
   if (sc && sc.error) {
     scHtml = `<div class="mnow err">${esc(sc.error)}</div>`;
   } else if (sc) {
@@ -2689,7 +2689,7 @@ function renderInspectResult(d, file, mySeq = inspectSeq) {
         `<div class="note flush" style="text-align:center;">${esc(d.filename)} · ${fmtSize(d.size_bytes)}${dims ? ` · ${dims[0]}×${dims[1]}` : ''}</div>` +
       `</div>` +
       `<div class="inspect-right-col">` +
-        `<div class="card"><div class="kpi-title">Source Classify v8 (Pixels Only)</div>${scHtml}</div>` +
+        `<div class="card"><div class="kpi-title">Source Classify v12 (Pixels Only)</div>${scHtml}</div>` +
         `<div class="card"><div class="kpi-title">Detected Visible Marks</div><div class="kv-list">${visHtml}</div></div>` +
         `<div class="card">` +
           `<details class="studio-details" style="border-top:0;padding-top:0;">` +

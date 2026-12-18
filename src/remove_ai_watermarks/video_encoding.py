@@ -321,8 +321,100 @@ def probe_video_duration(path: Path) -> float:
     return duration
 
 
-def probe_video_timestamps(source: Path) -> tuple[float, ...]:
-    """Read authoritative display timestamps for the first video stream."""
+@dataclass(frozen=True)
+class VideoKeyframeSpec:
+    """Keyframe packet layout and codec properties for selective GOP stream-copy."""
+
+    codec_name: str
+    profile_name: str | None
+    start_pts: int | None
+    has_b_frames: int
+    packet_count: int
+    keyframes: tuple[tuple[int, float], ...]
+
+
+def probe_video_keyframes(source: Path) -> VideoKeyframeSpec | None:
+    """Inspect packet keyframe indices, timestamps, and H.264 stream parameters."""
+    raw = _run_ffprobe(
+        source,
+        (
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,profile,start_pts,has_b_frames:packet=pts_time,flags",
+        ),
+        purpose="video keyframes",
+        output_format="json",
+    )
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+        stream = payload["streams"][0]
+        packets = payload.get("packets", [])
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return None
+    codec_name = stream.get("codec_name")
+    if not isinstance(codec_name, str) or not packets:
+        return None
+    keyframes: list[tuple[int, float]] = []
+    for idx, pkt in enumerate(packets):
+        flags = pkt.get("flags", "")
+        pts_raw = pkt.get("pts_time")
+        if isinstance(flags, str) and "K" in flags and pts_raw is not None:
+            try:
+                pts_val = float(pts_raw)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(pts_val):
+                return None
+            keyframes.append((idx, pts_val))
+    if not keyframes:
+        return None
+    raw_start_pts = stream.get("start_pts")
+    raw_b = stream.get("has_b_frames")
+    return VideoKeyframeSpec(
+        codec_name=codec_name,
+        profile_name=stream.get("profile") if isinstance(stream.get("profile"), str) else None,
+        start_pts=raw_start_pts if isinstance(raw_start_pts, int) else None,
+        has_b_frames=raw_b if isinstance(raw_b, int) else 0,
+        packet_count=len(packets),
+        keyframes=tuple(keyframes),
+    )
+
+
+def count_decoded_video_frames(source: Path) -> int | None:
+    """Count exact decodable video frames via ffprobe without materializing Python buffers."""
+    raw = _run_ffprobe(
+        source,
+        (
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+        ),
+        purpose="decoded frame count",
+        output_format="csv=p=0",
+    )
+    if raw is None:
+        return None
+    token = raw.strip().splitlines()[0].strip() if raw.strip() else ""
+    return int(token) if token.isdigit() else None
+
+
+def write_raw_frame_bytes(pipe: BinaryIO, array: Any) -> None:
+    """Write a C-contiguous byte view of ``array`` without allocating an extra bytes copy."""
+    import numpy as np
+
+    contiguous = np.asarray(array)
+    if not contiguous.flags.c_contiguous:
+        contiguous = np.ascontiguousarray(contiguous)
+    pipe.write(contiguous.data.cast("B"))
+
+
+def _probe_frame_timestamps(source: Path) -> tuple[float, ...]:
+    """Fallback frame-level timestamp probe via full stream demux/decode."""
     raw_timestamps = _run_ffprobe(
         source,
         (
@@ -346,6 +438,51 @@ def probe_video_timestamps(source: Path) -> tuple[float, ...]:
         log.warning("ffprobe returned no finite frame timestamps for %s", source)
         return ()
     return timestamps
+
+
+def probe_video_timestamps(source: Path) -> tuple[float, ...]:
+    """Read authoritative display timestamps for the first video stream.
+
+    Reads container packet PTS first to avoid decoding every video frame, and
+    falls back to ``-show_frames`` when packet PTS is incomplete, carries
+    discarded edit-list packets, or contains duplicate timestamps.
+    """
+    raw_packets = _run_ffprobe(
+        source,
+        (
+            "-select_streams",
+            "v:0",
+            "-show_packets",
+            "-show_entries",
+            "packet=pts_time,flags",
+        ),
+        purpose="video packet timestamps",
+        output_format="csv=p=0",
+    )
+    if raw_packets is None:
+        return ()
+    pts_values: list[float] = []
+    fallback_needed = False
+    for line in raw_packets.splitlines():
+        if not line:
+            continue
+        parts = line.split(",")
+        try:
+            pts_val = float(parts[0])
+        except ValueError:
+            fallback_needed = True
+            break
+        if not math.isfinite(pts_val):
+            fallback_needed = True
+            break
+        flags = parts[1].strip() if len(parts) > 1 else ""
+        if flags and " " not in flags and set(flags) <= set("KDCBT_") and "D" in flags:
+            fallback_needed = True
+            break
+        pts_values.append(pts_val)
+    if fallback_needed or not pts_values or (len(pts_values) > 1 and len(set(pts_values)) != len(pts_values)):
+        return _probe_frame_timestamps(source)
+    return tuple(sorted(pts_values))
 
 
 @contextmanager
@@ -418,6 +555,7 @@ def _video_codec_args(
     profile: VideoEncodeProfile,
     encoder: str = "software",
     ffmpeg_path: str | None = None,
+    h264_profile: str | None = None,
 ) -> list[str]:
     high_depth = profile.pixel_format in HIGH_BIT_DEPTH_PIXEL_FORMATS
     is_isobmff = suffix in {".mp4", ".mov", ".m4v"}
@@ -453,6 +591,8 @@ def _video_codec_args(
         if is_isobmff:
             args.extend(["-tag:v", "hvc1"])
         x265_params = ["log-level=error"]
+        if crf == 0:
+            x265_params.append("lossless=1")
         if profile.color_primaries in {"bt2020", "bt709"}:
             x265_params.append(f"colorprim={profile.color_primaries}")
         if profile.color_transfer in {"smpte2084", "arib-std-b67", "bt709", "bt2020-10"}:
@@ -464,6 +604,8 @@ def _video_codec_args(
         args.extend(["-x265-params", ":".join(x265_params)])
         return args
     args = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf)]
+    if h264_profile is not None and crf > 0 and profile.pixel_format == "yuv420p":
+        args.extend(["-profile:v", h264_profile])
     x264_params: list[str] = []
     if profile.color_primaries == "bt709":
         x264_params.append("colorprim=bt709")
@@ -494,6 +636,20 @@ def _profile_args(profile: VideoEncodeProfile) -> list[str]:
     return args
 
 
+def container_format_args(suffix: str) -> list[str]:
+    """Return explicit ffmpeg muxer format flags when extension auto-detection is restrictive."""
+    return ["-f", "mp4"] if suffix.lower() == ".m4v" else []
+
+
+def mp4_timescale_args(suffix: str, time_base: str | None) -> list[str]:
+    """Return ISOBMFF video track timescale flags when the source time base has unit numerator."""
+    if suffix.lower() in {".mp4", ".mov", ".m4v"} and time_base is not None:
+        numerator, denominator = (int(part) for part in time_base.split("/", 1))
+        if numerator == 1:
+            return ["-video_track_timescale", str(denominator)]
+    return []
+
+
 def raw_video_command(
     output: Path,
     *,
@@ -506,6 +662,7 @@ def raw_video_command(
     copy_input_timestamps: bool = False,
     input_pix_fmt: str = "bgr24",
     encoder: str = "software",
+    h264_profile: str | None = None,
 ) -> list[str]:
     """Build an ffmpeg command for BGR/BGR48LE frames on standard input."""
     if encoder not in VIDEO_ENCODERS:
@@ -536,7 +693,14 @@ def raw_video_command(
         *frame_input,
         "-map",
         "0:v:0",
-        *_video_codec_args(output.suffix.lower(), crf=crf, profile=profile, encoder=encoder, ffmpeg_path=ffmpeg),
+        *_video_codec_args(
+            output.suffix.lower(),
+            crf=crf,
+            profile=profile,
+            encoder=encoder,
+            ffmpeg_path=ffmpeg,
+            h264_profile=h264_profile,
+        ),
         *_profile_args(profile),
         "-map_metadata",
         "-1",
@@ -546,10 +710,8 @@ def raw_video_command(
     command.extend(["-fps_mode", "passthrough"])
     if copy_input_timestamps:
         command.extend(["-avoid_negative_ts", "disabled"])
-    if output.suffix.lower() in {".mp4", ".mov", ".m4v"} and profile.time_base is not None:
-        numerator, denominator = (int(part) for part in profile.time_base.split("/", 1))
-        if numerator == 1:
-            command.extend(["-video_track_timescale", str(denominator)])
+    command.extend(mp4_timescale_args(output.suffix, profile.time_base))
+    command.extend(container_format_args(output.suffix))
     command.append(str(output))
     return command
 
@@ -562,6 +724,7 @@ def mux_encoded_video(
     strip_metadata: bool,
     copy_input_timestamps: bool = False,
     trim_end_seconds: float | None = None,
+    video_input_args: Sequence[str] = (),
 ) -> None:
     """Copy encoded video and source audio into the final container."""
     ffmpeg = require_video_tool("ffmpeg")
@@ -571,6 +734,7 @@ def mux_encoded_video(
         "-loglevel",
         "error",
         *(["-copyts"] if copy_input_timestamps else []),
+        *video_input_args,
         "-i",
         str(encoded_video),
         *(["-to", f"{trim_end_seconds:.6f}"] if trim_end_seconds is not None else []),
@@ -591,6 +755,7 @@ def mux_encoded_video(
         command.extend(["-avoid_negative_ts", "disabled"])
     if output.suffix.lower() in {".mp4", ".mov", ".m4v"}:
         command.extend(["-movflags", "+faststart"])
+    command.extend(container_format_args(output.suffix))
     command.append(str(output))
     with tempfile.TemporaryFile(mode="w+b") as stderr_buffer:
         result = subprocess.run(  # noqa: S603

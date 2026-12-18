@@ -381,7 +381,7 @@
           <svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
         </div>
         <strong data-i18n="inspectDropTitle">Drop an image or video, click, or Ctrl+V paste to inspect</strong>
-        <small data-i18n="inspectDropSub">Checks C2PA, EXIF, TC260, visible watermarks (with overlay) + Source Classify v8</small>
+        <small data-i18n="inspectDropSub">Checks C2PA, EXIF, TC260, visible watermarks (with overlay) + Source Classify v12</small>
         <input id="inspectFile" type="file" accept="image/*,video/*,.heic,.heif,.avif,.jfif,.tif,.tiff" hidden />
       </div>
       <div id="inspectOut" class="inspect-out" hidden></div>
@@ -397,7 +397,7 @@
                 <svg class="ico ico-sm" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
                 <span data-i18n="vidQuick">Visible + Metadata</span>
               </span>
-              <span class="badge ok">18 Marks</span>
+              <span class="badge ok">25 Marks</span>
             </div>
             <p data-i18n="vidQuickDesc">Auto-removes Sora 2, Veo, Seedance, Kling, Hailuo, Doubao, Vidu, Wan &amp; more.</p>
           </button>
@@ -434,10 +434,10 @@
           <input id="vidFile" type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.flv" multiple hidden />
         </div>
         <div class="drop-footer" id="vidOptFooter">
-          <span class="note flush" id="vidModeNote" data-i18n="vidModeNoteText">18 registered video marks + optical-flow temporal smoothing</span>
+          <span class="note flush" id="vidModeNote" data-i18n="vidModeNoteText">25 registered video marks + optical-flow temporal smoothing</span>
           <button id="vidOptToggleBtn" class="ghost xs opt-pill" type="button" aria-expanded="false" aria-controls="vidOptPanel">
             <svg class="ico ico-sm" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            <span id="vidOptSummary">Options: Auto (18 marks) · MI-GAN</span>
+            <span id="vidOptSummary">Options: Auto (25 marks) · MI-GAN</span>
             <span id="vidOptCaret" aria-hidden="true">▾</span>
           </button>
         </div>
@@ -445,10 +445,17 @@
           <div class="field" id="vidMarkField">
             <label for="vidMarkSel" data-i18n="vidMarkLabel">Visible Mark</label>
             <select id="vidMarkSel">
-              <option value="auto">Auto (scan all 18 marks)</option>
+              <option value="auto">Auto (scan all 25 marks)</option>
               <option value="sora">Sora 2</option>
               <option value="veo">Google Veo</option>
               <option value="kling">Kling AI</option>
+              <option value="runway">Runway</option>
+              <option value="luma">Luma Dream Machine</option>
+              <option value="pixverse">PixVerse</option>
+              <option value="heygen">HeyGen</option>
+              <option value="sync_labs">Sync Labs</option>
+              <option value="higgsfield">Higgsfield</option>
+              <option value="tiktok_ai">TikTok AI</option>
               <option value="seedance">Seedance</option>
               <option value="hailuo">Hailuo AI (MiniMax)</option>
               <option value="doubao">Doubao</option>
@@ -480,9 +487,9 @@
             <select id="vidInvProf">
               <option value="auto">Auto (Wan 2.1 / SynthID)</option>
               <option value="synthid">SynthID VAE (certified)</option>
-              <option value="seedance-experimental">Seedance Experimental</option>
-              <option value="wan21-synthid-experimental">Wan 2.1 SynthID (experimental)</option>
-              <option value="wan21-seedance-experimental">Wan 2.1 Seedance (experimental)</option>
+              <option value="seedance">Seedance</option>
+              <option value="wan21-synthid">Wan 2.1 SynthID</option>
+              <option value="wan21-seedance">Wan 2.1 Seedance</option>
             </select>
           </div>
           <label class="chk" id="vidTempField">

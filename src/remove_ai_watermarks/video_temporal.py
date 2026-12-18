@@ -20,23 +20,44 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
+_FLOW_MAX_LONG_SIDE = 512
+
+
+def downscale_for_flow(frame: NDArray[Any], max_long_side: int = _FLOW_MAX_LONG_SIDE) -> NDArray[Any]:
+    """Downsample ``frame`` to at most ``max_long_side`` along its longer axis using area averaging."""
+    height, width = frame.shape[:2]
+    long_side = max(width, height)
+    if long_side <= max_long_side:
+        return frame
+    scale = max_long_side / float(long_side)
+    return cv2.resize(
+        frame,
+        (max(16, round(width * scale)), max(16, round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _scaled_farneback(from_gray: NDArray[Any], to_gray: NDArray[Any]) -> NDArray[Any]:
+    """Run Farneback optical flow at bounded resolution and scale vectors back to native geometry."""
+    height, width = from_gray.shape[:2]
+    if max(width, height) <= _FLOW_MAX_LONG_SIDE:
+        return cv2.calcOpticalFlowFarneback(from_gray, to_gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+    small_from = downscale_for_flow(from_gray)
+    small_to = downscale_for_flow(to_gray)
+    work_h, work_w = small_from.shape[:2]
+    small_flow = cv2.calcOpticalFlowFarneback(small_from, small_to, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+    full_flow = cv2.resize(small_flow, (width, height), interpolation=cv2.INTER_LINEAR)
+    full_flow[..., 0] *= float(width) / float(work_w)
+    full_flow[..., 1] *= float(height) / float(work_h)
+    return full_flow
+
+
 def _backward_map(
     current_gray: NDArray[Any],
     previous_gray: NDArray[Any],
 ) -> tuple[NDArray[Any], NDArray[Any]]:
     """Build a remap from a previous frame into current coordinates."""
-    flow = cv2.calcOpticalFlowFarneback(
-        current_gray,
-        previous_gray,
-        None,
-        0.5,
-        3,
-        15,
-        3,
-        5,
-        1.2,
-        0,
-    )
+    flow = _scaled_farneback(current_gray, previous_gray)
     height, width = current_gray.shape
     flow[..., 0] += np.arange(width, dtype=np.float32)[None, :]
     flow[..., 1] += np.arange(height, dtype=np.float32)[:, None]
@@ -239,6 +260,23 @@ def stabilize_filled_frame_bidirectional(
         nb_src_crop = nb_src[y0:y1, x0:x1]
         nb_clean_crop = nb_clean[y0:y1, x0:x1]
         nb_mask_crop = nb_mask[y0:y1, x0:x1]
+        nb_hole = nb_mask_crop > 0
+        zero_covered = current_hole & nb_hole
+        if float(np.mean(zero_covered[current_hole])) >= 0.85:
+            zero_occ = current_hole | nb_hole
+            zero_ctx = cv2.dilate(zero_occ.astype(np.uint8), kernel).astype(bool) & ~zero_occ
+            if np.count_nonzero(zero_ctx) >= 64:
+                zero_res = float(
+                    np.mean(
+                        np.abs(
+                            current_source_crop[zero_ctx].astype(np.float32) - nb_src_crop[zero_ctx].astype(np.float32)
+                        )
+                    )
+                )
+                if zero_res <= min(_depth_bounds(current_cleaned.dtype, 1.25)[0], eff_max_residual):
+                    conf = max(0.0, 1.0 - zero_res / eff_max_residual)
+                    accepted.append((conf, zero_covered, nb_clean_crop.astype(np.float32)))
+                    continue
         maps = _background_aligned_maps(current_source_crop, current_mask_crop, nb_src_crop, nb_mask_crop)
         warped_nb_src = _backward_warp(nb_src_crop, maps)
         warped_nb_clean = _backward_warp(nb_clean_crop, maps)
@@ -405,9 +443,7 @@ def recover_unobscured_background(
     curr_guard = cv2.dilate(curr_hole.astype(np.uint8) * 255, guard_kernel)
     curr_guard_mask = curr_guard > 0
     curr_gray_raw = _to_gray_u8(curr_src_crop)
-    # Pre-inpaint the watermark out of the flow-estimation grayscale image so
-    # Farneback tracks background motion rather than the moving overlay itself.
-    curr_gray_clean = cv2.inpaint(curr_gray_raw, curr_guard, 3.0, cv2.INPAINT_TELEA)
+    curr_gray_clean: NDArray[Any] | None = None
 
     ring_dilation = max(9, round(max(mask_width, mask_height) * 0.30)) | 1
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_dilation, ring_dilation))
@@ -451,7 +487,26 @@ def recover_unobscured_background(
             donor_mask_crop = donor_mask[y0:y1, x0:x1]
             if np.any(donor_mask_crop > 0):
                 donor_guard = cv2.dilate((donor_mask_crop > 0).astype(np.uint8) * 255, guard_kernel)
+                donor_guard_bool = donor_guard > 0
+                if float(np.mean(donor_guard_bool[curr_hole])) >= 0.98:
+                    static_ctx = outer_ring & ~(curr_guard_mask | donor_guard_bool)
+                    if int(np.count_nonzero(static_ctx)) >= 48:
+                        static_mae = float(
+                            np.mean(
+                                np.abs(
+                                    curr_gray_raw[static_ctx].astype(np.float32)
+                                    - donor_gray_raw[static_ctx].astype(np.float32)
+                                )
+                            )
+                        )
+                        if static_mae < 1.25:
+                            continue
                 donor_gray_clean = cv2.inpaint(donor_gray_raw, donor_guard, 3.0, cv2.INPAINT_TELEA)
+
+        if curr_gray_clean is None:
+            # Pre-inpaint the watermark out of the flow-estimation grayscale image lazily so
+            # static overlapping donors skip both Telea and dense Farneback completely.
+            curr_gray_clean = cv2.inpaint(curr_gray_raw, curr_guard, 3.0, cv2.INPAINT_TELEA)
 
         flow_to_donor, fb_err = _coarse_shifted_flow(curr_gray_clean, donor_gray_clean)
         _raw_maps, _raw_bounds, _raw_donor_masked, raw_context = _project_donor_flow(flow_to_donor, donor_guard)
@@ -524,18 +579,7 @@ def _flow_field(
     to_gray: NDArray[Any],
 ) -> NDArray[Any]:
     """Estimate dense Farneback displacement from ``from_gray`` into ``to_gray``."""
-    return cv2.calcOpticalFlowFarneback(
-        from_gray,
-        to_gray,
-        None,
-        0.5,
-        3,
-        15,
-        3,
-        5,
-        1.2,
-        0,
-    )
+    return _scaled_farneback(from_gray, to_gray)
 
 
 def _displacement_to_maps(flow: NDArray[Any]) -> tuple[NDArray[Any], NDArray[Any]]:
@@ -1316,3 +1360,58 @@ def detect_ai_bumper_start(
             best_jump = cut_strength
             best_cut = offset + cut
     return best_cut
+
+
+def _ultra_low_freq_blur(image_f32: NDArray[Any], sigma: float) -> NDArray[Any]:
+    """Compute a fast ultra-low-frequency Gaussian blur via 1/4-scale pyramid."""
+    height, width = image_f32.shape[:2]
+    small_w = max(8, width // 4)
+    small_h = max(8, height // 4)
+    small = cv2.resize(image_f32, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    small_sigma = max(1.0, sigma / 4.0)
+    blurred_small = cv2.GaussianBlur(small, (0, 0), small_sigma, borderType=cv2.BORDER_REFLECT_101)
+    return cv2.resize(blurred_small, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def anchor_low_freq_color(
+    source: NDArray[Any],
+    candidate: NDArray[Any],
+    *,
+    sigma: float | None = None,
+) -> NDArray[Any]:
+    """Anchor only ultra-low-frequency CIE Lab illumination and chroma to ``source``.
+
+    Transfers spatial frequencies below ``sigma >= 32 px`` (~200 px wavelength) so
+    VAE white-balance and exposure drift are corrected without leaking mid- or
+    high-frequency watermark carriers from ``source``. Supports ``uint8`` and
+    ``uint16`` BGR frames.
+    """
+    height, width = candidate.shape[:2]
+    eff_sigma = max(32.0, max(height, width) / 32.0) if sigma is None else max(8.0, float(sigma))
+    src_aligned = (
+        source
+        if source.shape[:2] == (height, width)
+        else cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+    )
+    src_scale = 65535.0 if src_aligned.dtype == np.uint16 else 255.0
+    cand_scale = 65535.0 if candidate.dtype == np.uint16 else 255.0
+    src_f32 = np.clip(src_aligned.astype(np.float32) / src_scale, 0.0, 1.0)
+    cand_f32 = np.clip(candidate.astype(np.float32) / cand_scale, 0.0, 1.0)
+
+    low_src = _ultra_low_freq_blur(src_f32, eff_sigma)
+    low_cand = _ultra_low_freq_blur(cand_f32, eff_sigma)
+    src_lab_low = cv2.cvtColor(low_src, cv2.COLOR_BGR2Lab)
+    cand_lab_low = cv2.cvtColor(low_cand, cv2.COLOR_BGR2Lab)
+    delta_lab = src_lab_low - cand_lab_low
+    if float(np.max(np.abs(delta_lab))) < 1e-4:
+        return candidate.copy()
+    cand_lab = cv2.cvtColor(cand_f32, cv2.COLOR_BGR2Lab)
+
+    cand_lab[..., 0] = np.clip(cand_lab[..., 0] + delta_lab[..., 0], 0.0, 100.0)
+    cand_lab[..., 1] = np.clip(cand_lab[..., 1] + delta_lab[..., 1], -127.0, 127.0)
+    cand_lab[..., 2] = np.clip(cand_lab[..., 2] + delta_lab[..., 2], -127.0, 127.0)
+
+    anchored_bgr = np.clip(cv2.cvtColor(cand_lab, cv2.COLOR_Lab2BGR), 0.0, 1.0)
+    if candidate.dtype == np.uint16:
+        return np.clip(np.rint(anchored_bgr * 65535.0), 0.0, 65535.0).astype(np.uint16)
+    return np.clip(np.rint(anchored_bgr * 255.0), 0.0, 255.0).astype(np.uint8)

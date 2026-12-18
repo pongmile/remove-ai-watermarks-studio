@@ -24,6 +24,82 @@ def _mock_watermark_runtime_deps(monkeypatch):
     monkeypatch.setattr(watermark_remover, "is_watermark_removal_available", lambda: True)
 
 
+def test_qwen_text_encoder_vram_map_resolves_transformers_class_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    configs = pytest.importorskip("diffsynth.configs")
+    qwen = pytest.importorskip("transformers.models.qwen2_5_vl.modeling_qwen2_5_vl")
+    new_names = ("Qwen2_5_VLRMSNorm", "Qwen2_5_VLVisionRotaryEmbedding")
+    if not all(hasattr(qwen, name) for name in new_names):
+        pytest.skip("This Transformers version predates the Qwen class rename")
+
+    from diffsynth.models.model_loader import ModelPool
+
+    from remove_ai_watermarks._internal.qwen_zimage_pipeline import _normalize_qwen_text_encoder_vram_map
+
+    encoder = "diffsynth.models.qwen_image_text_encoder.QwenImageTextEncoder"
+    old_names = ("Qwen2RMSNorm", "Qwen2_5_VisionRotaryEmbedding")
+    wrapper = "diffsynth.core.vram.layers.AutoWrappedModule"
+    prefix = qwen.__name__
+    for name in old_names:
+        monkeypatch.delattr(qwen, name, raising=False)
+    original = {"torch.nn.Embedding": wrapper, **{f"{prefix}.{name}": wrapper for name in old_names}}
+    monkeypatch.setitem(configs.VRAM_MANAGEMENT_MODULE_MAPS, encoder, original)
+
+    _normalize_qwen_text_encoder_vram_map()
+    _normalize_qwen_text_encoder_vram_map()
+
+    mapping = configs.VRAM_MANAGEMENT_MODULE_MAPS[encoder]
+    assert mapping == {"torch.nn.Embedding": wrapper, **{f"{prefix}.{name}": wrapper for name in new_names}}
+    assert all(f"{prefix}.{name}" in original for name in old_names)
+    pool = ModelPool()
+    resolved = pool.fetch_module_map(
+        encoder,
+        {"offload_dtype": torch.float8_e4m3fn, "offload_device": "disk"},
+    )
+    assert resolved is not None
+    assert {getattr(qwen, name) for name in new_names}.issubset(resolved)
+
+
+@pytest.mark.parametrize(
+    ("prompt_cached", "expected"),
+    [
+        (False, ["normalize", "from_pretrained"]),
+        (True, ["from_pretrained"]),
+    ],
+)
+def test_qwen_load_global_normalizes_vram_map_only_when_loading_text_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_cached: bool,
+    expected: list[str],
+) -> None:
+    qwen_image = pytest.importorskip("diffsynth.pipelines.qwen_image")
+    diffusion = pytest.importorskip("diffsynth.diffusion")
+
+    from remove_ai_watermarks._internal import qwen_zimage_pipeline
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        qwen_zimage_pipeline,
+        "_normalize_qwen_text_encoder_vram_map",
+        lambda: events.append("normalize"),
+    )
+    monkeypatch.setattr(
+        qwen_image.QwenImagePipeline,
+        "from_pretrained",
+        staticmethod(lambda **_kwargs: (events.append("from_pretrained"), MagicMock())[1]),
+    )
+    monkeypatch.setattr(diffusion, "FlowMatchScheduler", lambda *_a, **_k: MagicMock())
+
+    pipeline = qwen_zimage_pipeline.QwenZImagePipeline(device="cuda", torch_dtype="bf16", cache_prompt_embeddings=False)
+    monkeypatch.setattr(pipeline, "_require_cuda", lambda: None)
+    monkeypatch.setattr(pipeline, "_qwen_vram_config", dict)
+    monkeypatch.setattr(pipeline, "_vram_limit", lambda: None)
+    monkeypatch.setattr(pipeline, "_prompt_is_cached", lambda *_a, **_k: prompt_cached)
+    pipeline._load_global()
+    assert events == expected
+
+
 def test_resolution_adaptive_denoise_preserves_calibrated_values():
     from remove_ai_watermarks._internal.two_stage_pipeline import resolution_adaptive_denoise
 
@@ -631,42 +707,16 @@ def test_cli_qwen_zimage_keeps_profile_postprocess_default(tmp_image_path, monke
     assert mock_engine.remove_watermark.call_args.kwargs["adaptive_polish"] is True
 
 
-def test_cli_forwards_verified_text_manifest(tmp_image_path, tmp_path, monkeypatch):
+def test_cli_rejects_retired_text_manifest_and_fidelity_anchor_flags(tmp_image_path):
     from remove_ai_watermarks import cli
 
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}", encoding="utf-8")
-    mock_engine = MagicMock()
-    mock_engine.remove_watermark.return_value = tmp_image_path
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.is_available", lambda: True)
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.InvisibleEngine", MagicMock(return_value=mock_engine))
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["invisible", str(tmp_image_path), "--text-manifest", str(manifest), "--force"],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert mock_engine.remove_watermark.call_args.kwargs["text_manifest"] == manifest
-
-
-def test_cli_reports_verified_text_manifest_errors(tmp_image_path, tmp_path, monkeypatch):
-    from remove_ai_watermarks import cli
-
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}", encoding="utf-8")
-    mock_engine = MagicMock()
-    mock_engine.remove_watermark.side_effect = ValueError("manifest pixels do not match")
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.is_available", lambda: True)
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.InvisibleEngine", MagicMock(return_value=mock_engine))
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["invisible", str(tmp_image_path), "--text-manifest", str(manifest), "--force"],
-    )
-
-    assert result.exit_code == 1
-    assert "manifest pixels do not match" in result.output
+    for retired in (
+        ["--text-manifest", str(tmp_image_path)],
+        ["--fidelity-anchor"],
+        ["--no-fidelity-anchor"],
+    ):
+        result = CliRunner().invoke(cli.main, ["invisible", str(tmp_image_path), *retired])
+        assert result.exit_code != 0
 
 
 def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
@@ -680,14 +730,11 @@ def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
     source = Image.new("RGB", (32, 32), (10, 20, 30))
     donor = Image.new("RGB", (32, 32), (40, 50, 60))
     global_result = Image.new("RGB", (32, 32), (70, 80, 90))
-    anchor = Image.new("RGB", (32, 32), (100, 110, 120))
     restored = Image.new("RGB", (32, 32), (130, 140, 150))
     pipeline._vae_roundtrip = MagicMock(return_value=donor)
     pipeline._run_global = MagicMock(return_value=global_result)
     monkeypatch.setattr(two_stage_pipeline, "detect_faces", lambda _image: [])
-    blend = MagicMock(return_value=anchor)
     restore = MagicMock(return_value=restored)
-    monkeypatch.setattr(text_restoration, "blend_fidelity_anchor", blend)
     monkeypatch.setattr(text_restoration, "restore_verified_text", restore)
     manifest = VerifiedTextManifest(
         "0" * 64,
@@ -699,16 +746,7 @@ def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
     result = pipeline.run(source, strength=0.1, seed=0, text_manifest=manifest)
 
     assert result is restored
-    # Off by default since 0.27.1 (leak finding, docs/text-protection-research.md):
-    # no whole-frame donor blend; the raw global result feeds restoration.
-    blend.assert_not_called()
     restore.assert_called_once_with(source, global_result, donor, manifest.lines)
-
-    result = pipeline.run(source, strength=0.1, seed=0, text_manifest=manifest, fidelity_anchor=True)
-
-    assert result is restored
-    blend.assert_called_once_with(global_result, donor)
-    restore.assert_called_with(source, anchor, donor, manifest.lines)
 
 
 def test_tiled_verified_text_is_rejected_before_model_work():
@@ -1269,6 +1307,20 @@ def test_chroma_global_stage_calls_diffusers_with_the_calibrated_shape(monkeypat
     assert "controlnet_conditioning_scale" not in call
 
 
+def test_default_prompt_cache_never_lands_in_the_user_cache():
+    """The call-shape test above once stored its zero embeddings under the production key."""
+    from remove_ai_watermarks import video_wan
+    from remove_ai_watermarks._internal import chroma_zimage_pipeline as chroma_mod
+    from remove_ai_watermarks._internal.two_stage_pipeline import _model_cache_dir
+
+    real_root = _model_cache_dir()
+    for path in (
+        chroma_mod._prompt_cache_path(*chroma_mod._CHROMA_PROMPT_CACHE_KEY),
+        video_wan._wan_prompt_cache_path(),
+    ):
+        assert not path.is_relative_to(real_root)
+
+
 def test_chroma_zimage_floors_to_its_own_latent_grid():
     """Chroma1 floors to /16, the same grid as Qwen but unlike SDXL's /8."""
     from remove_ai_watermarks._internal.chroma_zimage_pipeline import chroma_target_size
@@ -1299,9 +1351,7 @@ def test_watermark_remover_accepts_text_manifest_for_every_diffusers_profile(tmp
 
     assert runtime.run.call_count == 1
     assert runtime.run.call_args.kwargs["text_manifest"] is manifest
-    with pytest.raises(ValueError, match=r"fidelity anchor.*qwen-zimage"):
-        remover.remove_watermark(source, text_manifest=manifest, fidelity_anchor=True)
-    assert runtime.run.call_count == 1
+    assert "fidelity_anchor" not in runtime.run.call_args.kwargs
 
 
 def test_watermark_remover_dispatches_to_chroma_pipeline(monkeypatch):

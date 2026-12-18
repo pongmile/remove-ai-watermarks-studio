@@ -438,7 +438,7 @@ class TestSinglePassStreamingWebmAndEncoders:
         monkeypatch.setattr(video_invisible, "regenerate_video_candidate", fake_regenerate)
 
         out = tmp_path / "stream_clean.mp4"
-        res = remove_video_all(src, out, include_invisible=True, backend="cv2")
+        res = remove_video_all(src, out, include_invisible=True, invisible_profile="synthid", backend="cv2")
         assert seen_streams == [True]
         assert res.visible_removed_frames == 14
         assert res.invisible_removed is True
@@ -483,7 +483,7 @@ class TestSinglePassStreamingWebmAndEncoders:
 
         monkeypatch.setattr(video_invisible, "is_available", lambda: True)
         monkeypatch.setattr(video_invisible, "regenerate_video_candidate", fake_webm_regen)
-        res = remove_video_invisible(webm_src, tmp_path / "clip_clean.webm")
+        res = remove_video_invisible(webm_src, tmp_path / "clip_clean.webm", allow_unknown_source=True)
         assert res.total_frames == 4
         assert res.output == tmp_path / "clip_clean.webm"
 
@@ -612,7 +612,7 @@ class TestAudioSnacCodec:
             **_kwargs: Any,
         ) -> np.ndarray[Any, Any]:
             assert sample_rate == 48000
-            assert device == "cpu"
+            assert device in {"cpu", "mps", "cuda"}
             stem_shapes.append((int(samples.shape[0]), int(samples.shape[1])))
             return samples.copy()
 

@@ -43,6 +43,11 @@ class PerthReading:
     def detected(self) -> bool:
         return self.confidence > 0.5
 
+    @property
+    def assessable(self) -> bool:
+        """Every reading of this receiver is evidence, positive or negative."""
+        return True
+
 
 def _validated_package() -> Path:
     spec = importlib.util.find_spec("perth")
@@ -99,12 +104,20 @@ def load_model() -> object:
     return model
 
 
+def clear_model_cache() -> None:
+    """Release the cached Perth model."""
+    with _MODEL_LOCK:
+        load_model.cache_clear()
+
+
 def read(model: Any, samples: object) -> PerthReading:
     import numpy as np
 
     array = np.asarray(samples, dtype=np.float32)
     if array.ndim != 1 or len(array) < MIN_READ_SAMPLES or not np.isfinite(array).all():
         raise ValueError("Perth requires at least one second of finite mono samples at 16 kHz")
+    if not array.any():
+        return PerthReading(0.0)
     torch = import_module("torch")
     with _MODEL_LOCK, torch.inference_mode():
         if model.hp.sample_rate != SAMPLE_RATE:

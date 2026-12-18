@@ -24,7 +24,6 @@ import click
 from remove_ai_watermarks import __version__, image_io, watermark_registry
 from remove_ai_watermarks._internal.constants import (
     ALL_PRESETS,
-    AUDIO_BANDWIDTHS_KBPS,
     AUDIO_EXTENSIONS,
     AUDIO_METHODS,
     AUDIO_SCHEMES,
@@ -36,7 +35,9 @@ from remove_ai_watermarks._internal.constants import (
     VIDEO_MESSAGE_DEVICES,
     VIDEO_MESSAGE_METHODS,
     VIDEO_MESSAGE_SCHEMES,
+    VIDEO_VISIBLE_MARKS,
     AllPreset,
+    AudioDevice,
     AudioMethod,
     AudioScheme,
     AudioVendor,
@@ -52,13 +53,7 @@ from remove_ai_watermarks._internal.watermark_profiles import (
     strength_default_help,
     vendor_for_strength,
 )
-from remove_ai_watermarks.video import VIDEO_VISIBLE_MARKS
-from remove_ai_watermarks.video_synthid import (
-    DEFAULT_VIDEO_SYNTHID_FPS,
-    DEFAULT_VIDEO_SYNTHID_LONG_SIDE,
-    DEFAULT_VIDEO_SYNTHID_NOISE_STD,
-    VIDEO_SYNTHID_LATENT_MULTIPLE,
-)
+from remove_ai_watermarks.video_synthid import DEFAULT_VIDEO_SYNTHID_NOISE_STD
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -211,10 +206,6 @@ _controlnet_scale_option = click.option(
     "(structure/text preservation strength). Higher = closer to original structure.",
 )
 
-_unsharp_option = click.option(
-    "--unsharp", type=float, default=0.0, help="Unsharp-mask sharpening strength (0 = off, typical: 0.3-0.8)."
-)
-
 _adaptive_polish_option = click.option(
     "--adaptive-polish/--no-adaptive-polish",
     default=None,
@@ -222,7 +213,7 @@ _adaptive_polish_option = click.option(
     "targeting the input's sharpness, sparing text), countering the over-smoothed look. "
     "Unset follows the profile: ON for sdxl-zimage, OFF for qwen-zimage, whose "
     "upstream-matching output is left unchanged. It self-limits where there is no detail "
-    "deficit (text/flat graphics). Independent of --unsharp/--humanize.",
+    "deficit (text/flat graphics).",
 )
 
 
@@ -296,7 +287,7 @@ _strength_option = click.option(
 # (no C2PA; the IPTC tag is a standard code), and an unknown or stripped manifest
 # also leaves the resolution-adaptive curve in charge -- this flag is the way to
 # name the cohort when the user knows what the file does not say.
-_IMAGE_VENDOR_CHOICES = ("auto", "openai", "google", "microsoft", "meta")
+_IMAGE_VENDOR_CHOICES = ("auto", "openai", "google", "microsoft", "meta", "amazon", "bfl")
 _ALL_VENDOR_CHOICES = (*_IMAGE_VENDOR_CHOICES, *(v for v in AUDIO_VENDORS if v not in _IMAGE_VENDOR_CHOICES))
 
 _vendor_option = click.option(
@@ -316,11 +307,10 @@ _all_vendor_option = click.option(
     type=click.Choice(list(_ALL_VENDOR_CHOICES)),
     default="auto",
     help=(
-        "Known AI generator cohort (image: openai, google, microsoft, meta; "
-        "audio/video: google, elevenlabs, suno, udio, openai, cartesia, meta, "
-        "resemble, microsoft). Naming the cohort asserts the invisible mark is "
-        "present and runs the certified scrub even when provenance metadata was "
-        "already stripped."
+        f"Known AI generator cohort (image: {', '.join(_IMAGE_VENDOR_CHOICES[1:])}; "
+        f"audio/video: {', '.join((*AUDIO_VENDORS[1:], 'bfl'))}). "
+        "Naming the cohort asserts the invisible mark is present and runs the certified scrub "
+        "even when provenance metadata was already stripped."
     ),
 )
 
@@ -340,9 +330,6 @@ _seed_option = click.option(
     "at a fixed seed, because SynthID removal near the strength floor is seed-dependent.",
 )
 _hf_token_option = click.option("--hf-token", type=str, default=None, help="Hugging Face API token.")
-_humanize_option = click.option(
-    "--humanize", type=float, default=0.0, help="Analog Humanizer film grain intensity (0 = off, typical: 2.0-6.0)."
-)
 _max_resolution_option = click.option(
     "--max-resolution",
     type=int,
@@ -369,26 +356,6 @@ _cpu_offload_option = click.option(
         "the global stack of qwen-zimage, qwen21-zimage, and sdxl-zimage, which also "
         "stream theirs automatically on a card too small to hold it; chroma-zimage "
         "keeps its global stack resident either way."
-    ),
-)
-
-_text_manifest_option = click.option(
-    "--text-manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Experimental verified-text restoration manifest. Requires the text-restoration "
-        "extra, native untiled geometry, and no postprocessing."
-    ),
-)
-
-_fidelity_anchor_option = click.option(
-    "--fidelity-anchor/--no-fidelity-anchor",
-    default=False,
-    help=(
-        "With --text-manifest: blend 15% of the Qwen-VAE donor across the whole "
-        "frame. Off by default - the global blend was measured to return "
-        "detector-visible OpenAI SynthID on poster-scale manifests."
     ),
 )
 
@@ -522,7 +489,9 @@ def _write_output_or_exit(
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with staged_sibling(output) as staged:
-        if not image_io.write_bgr_with_alpha(staged, bgr, alpha, display_tags_from=display_source):
+        if not image_io.write_bgr_with_alpha(
+            staged, bgr, alpha, display_tags_from=display_source, orientation_applied=False
+        ):
             console.print(f"  Error: failed to write output (is the destination writable?): {output}")
             raise SystemExit(1)
         if not strip_metadata:
@@ -900,11 +869,11 @@ def _parse_frame_range(spec: str | None) -> tuple[int, int] | None:
 @click.option(
     "--backend",
     type=click.Choice(["auto", "cv2", "migan", "lama"]),
-    default="cv2",
-    help="Inpaint backend. cv2: instant, no model download. migan: light ONNX MI-GAN, ~1 GB RAM, "
-    "near-LaMa quality (extra 'migan'). lama: big-LaMa, best quality but ~4.7 GB RAM (extra 'lama').",
+    default="auto",
+    show_default=True,
+    help="Inpaint backend. auto: best installed (LaMa > MI-GAN > cv2). cv2: instant, no model download. "
+    "migan: light ONNX MI-GAN, ~1 GB RAM (extra 'migan'). lama: big-LaMa, best quality, ~4.7 GB RAM (extra 'lama').",
 )
-@click.option("--inpaint-method", type=click.Choice(["telea", "ns"]), default="telea", help="cv2 inpaint method.")
 @click.option("--dilate", type=int, default=3, help="Grow the box by this many px before inpainting.")
 @click.option("--strip-metadata/--keep-metadata", default=True, help="Strip AI metadata from output.")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output when erasing video.")
@@ -918,7 +887,6 @@ def cmd_erase(
     track: bool,
     output: Path | None,
     backend: Literal["auto", "cv2", "migan", "lama"],
-    inpaint_method: str,
     dilate: int,
     strip_metadata: bool,
     as_json: bool,
@@ -970,10 +938,9 @@ def cmd_erase(
     console.print(f"  Input:  {source.name}  ({w}x{h})  {len(boxes)} region(s), backend={resolved_img_backend}")
 
     t0 = time.monotonic()
-    method: Literal["telea", "ns"] = "ns" if inpaint_method == "ns" else "telea"
     try:
         with console.status(f"Erasing ({resolved_img_backend})..."):
-            result = erase(image, boxes=boxes, backend=resolved_img_backend, dilate=dilate, cv2_method=method)
+            result = erase(image, boxes=boxes, backend=resolved_img_backend, dilate=dilate)
     except RuntimeError as e:
         console.print(f"  Error: {e}")
         raise SystemExit(1) from e
@@ -994,16 +961,12 @@ def cmd_erase(
 @_pipeline_option
 @_seed_option
 @_hf_token_option
-@_humanize_option
 @_max_resolution_option
 @_controlnet_scale_option
-@_unsharp_option
 @_adaptive_polish_option
 @_tile_options
 @_force_option
 @_cpu_offload_option
-@_text_manifest_option
-@_fidelity_anchor_option
 @click.pass_context
 def cmd_invisible(
     ctx: click.Context,
@@ -1014,8 +977,6 @@ def cmd_invisible(
     pipeline: str,
     seed: int | None,
     hf_token: str | None,
-    humanize: float,
-    unsharp: float,
     max_resolution: int,
     controlnet_scale: float,
     adaptive_polish: bool | None,
@@ -1024,8 +985,6 @@ def cmd_invisible(
     tile_overlap: int,
     force: bool,
     cpu_offload: bool,
-    text_manifest: Path | None,
-    fidelity_anchor: bool,
 ) -> None:
     """Attempt to disrupt invisible AI watermarks through pixel regeneration.
 
@@ -1062,7 +1021,14 @@ def cmd_invisible(
     # image -- dominant paid score-0 cause), so the common skip path pays nothing for
     # engine construction. A skip never claims the image is clean; --force and an
     # explicit --vendor override.
-    if _should_skip_invisible_scrub(force or resolved_vendor is not None, source):
+    detected_vendor = vendor_for_strength(source) if resolved_vendor is None else None
+    visible_vendor = None
+    if resolved_vendor is None and detected_vendor is None:
+        from remove_ai_watermarks.api import visible_vendor_of
+
+        # A visible mark can name the model when the metadata is gone.
+        visible_vendor = visible_vendor_of(source)
+    if visible_vendor is None and _should_skip_invisible_scrub(force or resolved_vendor is not None, source):
         _no_invisible_signal_exit(source)
 
     def progress_cb(msg: str) -> None:
@@ -1084,8 +1050,7 @@ def cmd_invisible(
     # displayed and executed strength agree on the vendor-adaptive default. An explicit
     # --vendor override wins over detection: it names a cohort the file cannot prove
     # (Meta Content Seal never carries C2PA; a stripped manifest proves nothing).
-    detected_vendor = vendor_for_strength(source) if resolved_vendor is None else None
-    vendor_label = resolved_vendor or detected_vendor
+    vendor_label = resolved_vendor or detected_vendor or visible_vendor
     vendor_note = " (override)" if resolved_vendor else ""
     console.print(f"  Input:    {source.name}")
     console.print(f"  Pipeline: {pipeline}")
@@ -1101,16 +1066,12 @@ def cmd_invisible(
             output_path=output,
             strength=strength,
             seed=seed,
-            humanize=humanize,
-            unsharp=unsharp,
             adaptive_polish=adaptive_polish,
             max_resolution=max_resolution,
             vendor=vendor_label,
             tile=tile,
             tile_size=tile_size,
             tile_overlap=tile_overlap,
-            text_manifest=text_manifest,
-            fidelity_anchor=fidelity_anchor,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         console.print(f"  Error: {exc}")
@@ -1176,8 +1137,8 @@ def cmd_metadata(
     """Check or remove AI-generation metadata (images, video, and audio).
 
     Strips EXIF AI tags, PNG text chunks, C2PA provenance manifests, and the
-    China TC260 AIGC label. Beyond images (PNG/JPEG/WebP/AVIF/HEIF/JXL) it also
-    strips provenance metadata from MP4/MOV/M4V/M4A containers and, via ffmpeg,
+    China TC260 AIGC label. Beyond images (PNG/JPEG/WebP/GIF/AVIF/HEIF/JXL/TIFF/DNG)
+    it also strips provenance metadata from MP4/MOV/M4V/M4A containers and, via ffmpeg,
     from WebM/MKV/MKA/AVI/FLV/MP3/WAV/FLAC/OGG/OGA/Opus/AAC. The coded image,
     audio, and video data are left untouched.
     """
@@ -1205,7 +1166,9 @@ def cmd_metadata(
         raise SystemExit(1) from e
 
     if leftover:
-        console.print(f"  FAILED: {len(leftover)} AI metadata marker(s) survived in {out}")
+        console.print(
+            f"  FAILED: {len(leftover)} AI metadata marker(s) could not be removed; nothing was written to {out}"
+        )
         console.print(f"    still present: {', '.join(sorted(leftover))}")
         raise SystemExit(1)
     console.print(f"  AI metadata stripped -> {out}")
@@ -1256,30 +1219,33 @@ def cmd_audio() -> None:
     """Inspect audio watermarks and process supported research marks."""
 
 
-def _audio_method_options(func: Any) -> Any:
-    func = click.option(
-        "--vendor",
+def _audio_vendor_option(
+    func: Any = None,
+    *,
+    flag: str = "--vendor",
+    help_text: str = (
+        "Known source vendor when metadata was stripped; selects a wideband profile (e.g. DAC) "
+        "and authorizes scrubbing without --allow-unverified."
+    ),
+) -> Any:
+    opt = click.option(
+        flag,
         type=click.Choice(list(AUDIO_VENDORS)),
         default=AUDIO_VENDORS[0],
         show_default=True,
-        help=(
-            "Known source vendor when metadata was stripped; selects a wideband profile (e.g. DAC) "
-            "and authorizes scrubbing without --allow-unverified."
-        ),
-    )(func)
+        help=help_text,
+    )
+    return opt if func is None else opt(func)
+
+
+def _audio_method_options(func: Any) -> Any:
+    func = _audio_vendor_option(func)
     func = click.option(
         "--vocoder-device",
         type=click.Choice(list(AUDIO_VOCODER_DEVICES)),
         default=AUDIO_VOCODER_DEVICES[0],
         show_default=True,
-        help="Neural audio inference device for BigVGAN, DAC, EnCodec, and combined; CPU-only profiles require cpu.",
-    )(func)
-    func = click.option(
-        "--bandwidth",
-        type=click.Choice([str(bw) for bw in AUDIO_BANDWIDTHS_KBPS]),
-        default=str(AUDIO_BANDWIDTHS_KBPS[-1]),
-        show_default=True,
-        help="EnCodec bandwidth in kbps; applies to encodec and combined methods.",
+        help="Neural audio inference device for DAC, SNAC, EnCodec, and combined; spectral requires cpu.",
     )(func)
     return click.option(
         "--method",
@@ -1287,8 +1253,8 @@ def _audio_method_options(func: Any) -> Any:
         default=AUDIO_METHODS[0],
         show_default=True,
         help=(
-            "Select automatically, or choose spectral, EnCodec, combined, or full-track "
-            "BigVGAN, experimental CPU Mimi / CPU FocalCodec, or 44.1 kHz DAC (no SynthID decoder)."
+            "Select automatically, or choose spectral, EnCodec, combined, 44.1 kHz DAC, "
+            "or 44.1 kHz SNAC (fast on Apple Silicon MPS)."
         ),
     )(func)
 
@@ -1296,43 +1262,29 @@ def _audio_method_options(func: Any) -> Any:
 def _audio_scheme_option(
     func: Any = None,
     *,
-    default: AudioScheme = AUDIO_SCHEMES[0],
     flag: str = "--scheme",
 ) -> Any:
     opt = click.option(
         flag,
         type=click.Choice(list(AUDIO_SCHEMES)),
-        default=default,
+        default="auto",
         show_default=True,
-        help="Compatible public models to check; all requests every named model, auto checks installed models.",
+        help="Compatible public models to check; auto checks installed models, all requests every named model.",
     )
     return opt if func is None else opt(func)
 
 
 def _audio_permission_options(func: Any = None, *, prefix: str = "--") -> Any:
-    """Apply split audio verification and quality-override flags."""
-
-    def apply(target: Any) -> Any:
-        target = click.option(
-            f"{prefix}allow-quality-override",
-            is_flag=True,
-            help="Permit writing an output that fails the audio SNR/RMS/window integrity gate on the final attempt.",
-        )(target)
-        target = click.option(
-            f"{prefix}allow-positive",
-            is_flag=True,
-            help="Permit writing an output that still tests positive under local decoders on the final attempt.",
-        )(target)
-        return click.option(
-            f"{prefix}allow-unverified",
-            is_flag=True,
-            help=(
-                "Process without a local source-positive decoder match (or with --no-verify), "
-                "keeping the quality gate active."
-            ),
-        )(target)
-
-    return apply if func is None else apply(func)
+    """Apply audio unverified-processing permission flag."""
+    opt = click.option(
+        f"{prefix}allow-unverified",
+        is_flag=True,
+        help=(
+            "Process without a local source-positive decoder match (or with --no-verify), "
+            "keeping the quality gate active."
+        ),
+    )
+    return opt if func is None else opt(func)
 
 
 def _audio_check_label(scheme: str) -> str:
@@ -1340,9 +1292,8 @@ def _audio_check_label(scheme: str) -> str:
         "audioseal": "open AudioSeal",
         "wavmark": "public WavMark",
         "perth": "public Perth v1",
-        "silentcipher": "public SilentCipher-44k experimental receiver",
-        "silentcipher16": "public SilentCipher-16k experimental terminated pattern",
-        "all": "AudioSeal, WavMark, Perth v1, SilentCipher-44k, and the SilentCipher-16k terminated pattern",
+        "silentcipher": "public SilentCipher-44k",
+        "all": "AudioSeal, WavMark, Perth v1, and SilentCipher-44k",
         "auto": "installed compatible public audio watermark",
     }[scheme]
 
@@ -1378,6 +1329,10 @@ def cmd_audio_identify(
         return
     _banner()
     console.print(f"  Audio: {report.stream.sample_rate} Hz, {report.stream.channels} channel(s)")
+    if report.platform is not None:
+        console.print(f"  Platform: {report.platform}")
+    if report.resolved_vendor is not None:
+        console.print(f"  Resolved vendor: {report.resolved_vendor}")
     console.print(f"  Compatible watermark checks: {report.watermark_status.upper()}")
     console.print(f"  Metadata markers: {', '.join(report.metadata_markers) or 'none found'}")
     if report.recommended_recipe is not None:
@@ -1418,11 +1373,12 @@ def cmd_audio_metadata(
         _verification_error(exc, as_json=as_json)
 
     if check or not remove:
-        if as_json:
+        if as_json and not remove:
             click.echo(json.dumps(asdict(report), indent=2, default=str))
             return
-        _banner()
-        _print_metadata_report(source, report.has_ai_metadata, report.markers)
+        if not as_json:
+            _banner()
+            _print_metadata_report(source, report.has_ai_metadata, report.markers)
         if not remove:
             return
 
@@ -1438,7 +1394,10 @@ def cmd_audio_metadata(
         return
     _banner()
     if result.remaining:
-        console.print(f"  FAILED: {len(result.remaining)} AI metadata marker(s) survived in {result.output}")
+        console.print(
+            f"  FAILED: {len(result.remaining)} AI metadata marker(s) could not be removed; "
+            f"nothing was written to {result.output}"
+        )
         console.print(f"    still present: {', '.join(sorted(result.remaining))}")
         raise SystemExit(1)
     console.print(f"  AI metadata stripped -> {result.output}")
@@ -1454,12 +1413,12 @@ def cmd_audio_metadata(
     "-o",
     "--output",
     type=click.Path(dir_okay=False, path_type=Path),
-    help="Output WAV, FLAC, MP3, M4A, OGG, or Opus, default SOURCE_processed.wav.",
+    help="Output WAV, FLAC, MP3, M4A, OGG, OGA, Opus, AAC, or MKA, default SOURCE_processed.wav.",
 )
 @click.option(
     "--force",
     is_flag=True,
-    help="Alias enabling --allow-unverified, --allow-positive, and --allow-quality-override on the final attempt.",
+    help="Force processing even without a local source-positive match or when final decoder/quality checks fail.",
 )
 @click.option(
     "--verify/--no-verify",
@@ -1470,20 +1429,23 @@ def cmd_audio_metadata(
 @click.option(
     "--stream", type=click.IntRange(min=0), default=0, show_default=True, help="Audio track ordinal, starting at zero."
 )
+@click.option(
+    "--low-memory",
+    is_flag=True,
+    help="Evict cached neural audio models and empty GPU/MPS caches after processing.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit the result as JSON.")
 def cmd_audio_invisible(
     source: Path,
     output: Path | None,
     force: bool,
     allow_unverified: bool,
-    allow_positive: bool,
-    allow_quality_override: bool,
     verify: bool,
     stream: int,
+    low_memory: bool,
     as_json: bool,
     method: AudioMethod,
-    bandwidth: str,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     vendor: AudioVendor,
     scheme: AudioScheme,
 ) -> None:
@@ -1494,20 +1456,19 @@ def cmd_audio_invisible(
 
     target = output if output is not None else source.with_name(f"{source.stem}_processed.wav")
     try:
+        inv_extra: dict[str, Any] = {"low_memory": True} if low_memory else {}
         result = remove_audio_invisible(
             source,
             target,
             force=force,
             allow_unverified=allow_unverified,
-            allow_positive=allow_positive,
-            allow_quality_override=allow_quality_override,
             verify=verify,
             stream=stream,
             method=method,
-            bandwidth_kbps=float(bandwidth),
             vocoder_device=vocoder_device,
             vendor=vendor,
             scheme=scheme,
+            **inv_extra,
         )
     except (OSError, ImportError, RuntimeError, ValueError) as exc:
         _verification_error(exc, as_json=as_json)
@@ -1547,7 +1508,7 @@ def cmd_audio_invisible(
 
 @cmd_audio.command("all")
 @_audio_method_options
-@_audio_scheme_option(default="auto")
+@_audio_scheme_option
 @_audio_permission_options
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option(
@@ -1565,7 +1526,7 @@ def cmd_audio_invisible(
 @click.option(
     "--force",
     is_flag=True,
-    help="Alias enabling --allow-unverified, --allow-positive, and --allow-quality-override when --invisible is set.",
+    help="Force audio processing when --invisible is set even if unverified or failing final decoder/quality checks.",
 )
 @click.option(
     "--verify/--no-verify",
@@ -1577,6 +1538,11 @@ def cmd_audio_invisible(
     "--stream", type=click.IntRange(min=0), default=0, show_default=True, help="Audio track ordinal, starting at zero."
 )
 @click.option("--keep-standard/--remove-all", default=True, help="Keep standard metadata.")
+@click.option(
+    "--low-memory",
+    is_flag=True,
+    help="Evict cached neural audio models and empty GPU/MPS caches after processing.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit the result as JSON.")
 def cmd_audio_all(
     source: Path,
@@ -1584,15 +1550,13 @@ def cmd_audio_all(
     invisible: bool,
     force: bool,
     allow_unverified: bool,
-    allow_positive: bool,
-    allow_quality_override: bool,
     verify: bool,
     stream: int,
     keep_standard: bool,
+    low_memory: bool,
     as_json: bool,
     method: AudioMethod,
-    bandwidth: str,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     vendor: AudioVendor,
     scheme: AudioScheme,
 ) -> None:
@@ -1601,22 +1565,21 @@ def cmd_audio_all(
     from remove_ai_watermarks.audio import remove_audio_all
 
     try:
+        all_extra: dict[str, Any] = {"low_memory": True} if low_memory else {}
         result = remove_audio_all(
             source,
             output,
             include_invisible=invisible,
             force=force,
             allow_unverified=allow_unverified,
-            allow_positive=allow_positive,
-            allow_quality_override=allow_quality_override,
             verify=verify,
             stream=stream,
             method=method,
-            bandwidth_kbps=float(bandwidth),
             scheme=scheme,
             vocoder_device=vocoder_device,
             vendor=vendor,
             keep_standard=keep_standard,
+            **all_extra,
         )
     except (OSError, ImportError, RuntimeError, ValueError) as exc:
         _verification_error(exc, as_json=as_json)
@@ -1638,7 +1601,7 @@ def cmd_audio_all(
 
 @cmd_audio.command("batch")
 @_audio_method_options
-@_audio_scheme_option(default="auto")
+@_audio_scheme_option
 @_audio_permission_options
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option(
@@ -1663,7 +1626,7 @@ def cmd_audio_all(
 @click.option(
     "--force",
     is_flag=True,
-    help="Alias enabling --allow-unverified, --allow-positive, and --allow-quality-override when --invisible is set.",
+    help="Force audio processing when --invisible is set even if unverified or failing final decoder/quality checks.",
 )
 @click.option(
     "--verify/--no-verify",
@@ -1672,6 +1635,11 @@ def cmd_audio_all(
     help="Check selected compatible models before and after when --invisible is set.",
 )
 @click.option("--keep-standard/--remove-all", default=True, help="Keep standard metadata.")
+@click.option(
+    "--low-memory",
+    is_flag=True,
+    help="Evict cached neural audio models and empty GPU/MPS caches after each file.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit the batch summary as JSON.")
 def cmd_audio_batch(
     directory: Path,
@@ -1680,14 +1648,12 @@ def cmd_audio_batch(
     invisible: bool,
     force: bool,
     allow_unverified: bool,
-    allow_positive: bool,
-    allow_quality_override: bool,
     verify: bool,
     keep_standard: bool,
+    low_memory: bool,
     as_json: bool,
     method: AudioMethod,
-    bandwidth: str,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     vendor: AudioVendor,
     scheme: AudioScheme,
 ) -> None:
@@ -1697,6 +1663,7 @@ def cmd_audio_batch(
     from remove_ai_watermarks.audio import remove_audio_batch
 
     try:
+        batch_extra: dict[str, Any] = {"low_memory": True} if low_memory else {}
         result = remove_audio_batch(
             directory,
             output_dir,
@@ -1704,15 +1671,13 @@ def cmd_audio_batch(
             include_invisible=invisible,
             force=force,
             allow_unverified=allow_unverified,
-            allow_positive=allow_positive,
-            allow_quality_override=allow_quality_override,
             verify=verify,
             method=method,
-            bandwidth_kbps=float(bandwidth),
             scheme=scheme,
             vocoder_device=vocoder_device,
             vendor=vendor,
             keep_standard=keep_standard,
+            **batch_extra,
         )
     except (OSError, ImportError, RuntimeError, ValueError) as exc:
         _verification_error(exc, as_json=as_json)
@@ -1744,6 +1709,18 @@ def cmd_audio_batch(
         raise SystemExit(1)
 
 
+def _video_encoder_option(f: Any) -> Any:
+    from remove_ai_watermarks._internal.constants import VIDEO_ENCODERS
+
+    return click.option(
+        "--encoder",
+        type=click.Choice(list(VIDEO_ENCODERS)),
+        default="software",
+        show_default=True,
+        help="FFmpeg video encoder backend (auto prefers nvenc or videotoolbox when available).",
+    )(f)
+
+
 def _video_visible_options(f: Any) -> Any:
     """Apply the shared visible-video detector and fill options."""
     f = click.option(
@@ -1754,7 +1731,8 @@ def _video_visible_options(f: Any) -> Any:
     f = click.option(
         "--backend",
         type=click.Choice(["auto", "cv2", "migan", "lama"]),
-        default="cv2",
+        default="auto",
+        show_default=True,
         help="Per-frame visible-fill backend.",
     )(f)
     return click.option(
@@ -1765,32 +1743,44 @@ def _video_visible_options(f: Any) -> Any:
     )(f)
 
 
+# click.Choice is generic only since Click 8.2; subscripting it at runtime breaks 8.0 and 8.1.
+if TYPE_CHECKING:
+    _StrChoice = click.Choice[str]
+else:
+    _StrChoice = click.Choice
+
+
+class _VideoProfileChoice(_StrChoice):
+    """Advertise canonical video profiles while silently normalizing legacy *-experimental aliases."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> str:
+        from remove_ai_watermarks._internal.constants import VIDEO_PROFILE_ALIASES
+
+        if isinstance(value, str) and value in VIDEO_PROFILE_ALIASES:
+            value = VIDEO_PROFILE_ALIASES[value]
+        return str(super().convert(value, param, ctx))
+
+
 def _video_invisible_options(f: Any) -> Any:
     """Apply the shared invisible-video removal options."""
     f = click.option(
-        "--temporal-stabilize/--no-temporal-stabilize",
-        default=True,
-        show_default=True,
-        help="Motion-compensated optical-flow stabilization across VAE-regenerated frames.",
-    )(f)
-    f = click.option(
-        "--keep-fps",
+        "--low-memory",
         is_flag=True,
-        help="Preserve the source video's native frame rate instead of capping at --fps.",
+        help="Evict cached neural models and empty GPU/MPS caches between stages and files.",
     )(f)
     f = click.option(
         "--profile",
-        type=click.Choice(list(VIDEO_INVISIBLE_PROFILES)),
-        default="synthid",
+        type=_VideoProfileChoice(list(VIDEO_INVISIBLE_PROFILES)),
+        default="auto",
         show_default=True,
-        help="Video-pixel profile. Seedance and CUDA Wan 2.1 profiles are experimental.",
+        help="Video-pixel profile. 'auto' routes ByteDance/Seedance and SynthID clips automatically.",
     )(f)
     f = click.option(
         "--quality",
         type=click.Choice(["delivery", "master"]),
         default="delivery",
         show_default=True,
-        help="Output quality; master requires seedance-experimental or a wan21-*-experimental profile.",
+        help="Output quality; master requires seedance, wan21-synthid, or wan21-seedance.",
     )(f)
     f = click.option(
         "--device",
@@ -1810,16 +1800,8 @@ def _video_invisible_options(f: Any) -> Any:
     f = click.option(
         "--fps",
         type=click.FloatRange(min=1.0),
-        default=DEFAULT_VIDEO_SYNTHID_FPS,
-        show_default=True,
-        help="SynthID output frame rate, capped at the source frame rate.",
-    )(f)
-    f = click.option(
-        "--long-side",
-        type=click.IntRange(min=VIDEO_SYNTHID_LATENT_MULTIPLE),
-        default=DEFAULT_VIDEO_SYNTHID_LONG_SIDE,
-        show_default=True,
-        help="SynthID output long side in pixels.",
+        default=None,
+        help="Optional SynthID output frame-rate cap (default: preserve source frame rate).",
     )(f)
     return click.option(
         "--noise-std",
@@ -1832,13 +1814,11 @@ def _video_invisible_options(f: Any) -> Any:
 
 def _video_audio_invisible_options(f: Any) -> Any:
     """Apply optional multi-stream audio-watermark options to video all / video batch."""
-    f = click.option(
-        "--audio-vendor",
-        type=click.Choice(list(AUDIO_VENDORS)),
-        default=AUDIO_VENDORS[0],
-        show_default=True,
-        help="Known audio vendor when metadata was stripped; enables wideband audio scrubbing.",
-    )(f)
+    f = _audio_vendor_option(
+        f,
+        flag="--audio-vendor",
+        help_text="Known audio vendor when metadata was stripped; enables wideband audio scrubbing.",
+    )
     f = click.option(
         "--audio-stream",
         "audio_streams",
@@ -1854,8 +1834,8 @@ def _video_audio_invisible_options(f: Any) -> Any:
         "--audio-force",
         is_flag=True,
         help=(
-            "Alias enabling --audio-allow-unverified, --audio-allow-positive, and --audio-allow-quality-override "
-            "when --audio-invisible is set."
+            "Force audio processing when --audio-invisible is set even if unverified or failing "
+            "final decoder/quality checks."
         ),
     )(f)
     f = click.option(
@@ -1865,11 +1845,11 @@ def _video_audio_invisible_options(f: Any) -> Any:
         show_default=True,
         help="Audio watermark removal method when --audio-invisible is enabled.",
     )(f)
-    f = _audio_scheme_option(f, default="auto", flag="--audio-scheme")
+    f = _audio_scheme_option(f, flag="--audio-scheme")
     return click.option(
         "--audio-invisible/--no-audio-invisible",
-        default=False,
-        help="Inspect and clean compatible audio watermarks across all audio streams.",
+        default=None,
+        help="Inspect and clean audio watermarks across all audio streams (automatic when --invisible is enabled).",
     )(f)
 
 
@@ -1954,7 +1934,12 @@ def cmd_video_message_detect(
 @cmd_video_message.command("remove")
 @_video_message_options
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path), help="Output MP4, MOV, or M4V.")
+@click.option(
+    "-o",
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Output MP4, MOV, M4V, MKV, WebM, AVI, or FLV.",
+)
 @click.option(
     "--method",
     type=click.Choice(list(VIDEO_MESSAGE_METHODS)),
@@ -2031,27 +2016,25 @@ def cmd_video_message_remove(
     "-o",
     "--output",
     type=click.Path(dir_okay=False, path_type=Path),
-    help="Output MKV/MOV with PCM or MP4 with AAC, default SOURCE_audio_processed.mkv.",
+    help=(
+        "Output MKV/MOV/AVI with PCM, MP4 with AAC (also M4V/FLV), or WebM with Opus, "
+        "default SOURCE_audio_processed.mkv."
+    ),
 )
 @click.option(
-    "--stream", type=click.IntRange(min=0), default=0, show_default=True, help="Audio track ordinal, starting at zero."
-)
-@click.option(
-    "--all-streams",
-    is_flag=True,
-    help="Inspect and process every source-positive audio track instead of one --stream ordinal.",
-)
-@click.option(
-    "--target-stream",
-    "target_streams",
+    "--stream",
+    "streams",
     type=click.IntRange(min=0),
     multiple=True,
-    help="Audio stream ordinal to include in multi-stream processing (repeatable; implies --all-streams).",
+    help=(
+        "Zero-based audio stream ordinal to inspect/clean (repeatable; default: inspect all tracks "
+        "and clean every watermarked track)."
+    ),
 )
 @click.option(
     "--force",
     is_flag=True,
-    help="Alias enabling --allow-unverified, --allow-positive, and --allow-quality-override on the final attempt.",
+    help="Force processing even without a local source-positive match or when final decoder/quality checks fail.",
 )
 @click.option(
     "--verify/--no-verify",
@@ -2063,18 +2046,13 @@ def cmd_video_message_remove(
 def cmd_video_audio(
     source: Path,
     output: Path | None,
-    stream: int,
-    all_streams: bool,
-    target_streams: tuple[int, ...],
+    streams: tuple[int, ...],
     force: bool,
     allow_unverified: bool,
-    allow_positive: bool,
-    allow_quality_override: bool,
     verify: bool,
     as_json: bool,
     method: AudioMethod,
-    bandwidth: str,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     vendor: AudioVendor,
     scheme: AudioScheme,
 ) -> None:
@@ -2083,7 +2061,8 @@ def cmd_video_audio(
 
     from remove_ai_watermarks.video_audio import remove_video_audio, remove_video_audio_all_streams
 
-    use_multi = all_streams or bool(target_streams)
+    streams = tuple(dict.fromkeys(streams))
+    use_multi = len(streams) != 1
     target = output if output is not None else source.with_name(f"{source.stem}_audio_processed.mkv")
     try:
         outcome: Any = (
@@ -2092,28 +2071,22 @@ def cmd_video_audio(
                 target,
                 force=force,
                 allow_unverified=allow_unverified,
-                allow_positive=allow_positive,
-                allow_quality_override=allow_quality_override,
                 verify=verify,
                 method=method,
-                bandwidth_kbps=float(bandwidth),
                 vocoder_device=vocoder_device,
                 vendor=vendor,
                 scheme=scheme,
-                streams=target_streams or None,
+                streams=streams or None,
             )
             if use_multi
             else remove_video_audio(
                 source,
                 target,
-                stream=stream,
+                stream=streams[0],
                 force=force,
                 allow_unverified=allow_unverified,
-                allow_positive=allow_positive,
-                allow_quality_override=allow_quality_override,
                 verify=verify,
                 method=method,
-                bandwidth_kbps=float(bandwidth),
                 vocoder_device=vocoder_device,
                 vendor=vendor,
                 scheme=scheme,
@@ -2141,7 +2114,7 @@ def cmd_video_audio(
             console.print(
                 "No compatible source-positive audio signal; no output written."
                 if outcome.skipped
-                else f"Processed audio track {stream}: {outcome.output}"
+                else f"Processed audio track {streams[0]}: {outcome.output}"
             )
             console.print(f"Compatible {_audio_check_label(scheme)} checks: {status}")
             console.print(f"Processing method: {outcome.method}")
@@ -2159,16 +2132,30 @@ def cmd_video_audio(
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--no-visible", is_flag=True, help="Skip visible-mark detection; inspect metadata only.")
 @click.option("--audio/--no-audio", default=False, help="Inspect audio streams with compatible public decoders.")
-@_audio_scheme_option(default="auto", flag="--audio-scheme")
+@_audio_scheme_option(flag="--audio-scheme")
+@click.option(
+    "--invisible/--no-invisible",
+    default=False,
+    help="Inspect video frames for blind VideoSeal, PixelSeal, or ChunkySeal watermarks.",
+)
+@click.option(
+    "--invisible-scheme",
+    type=click.Choice(["auto", *VIDEO_MESSAGE_SCHEMES]),
+    default="auto",
+    show_default=True,
+    help="Public video watermark decoder(s) to check when --invisible is set.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
 def cmd_video_identify(
     source: Path,
     no_visible: bool,
     audio: bool,
     audio_scheme: AudioScheme,
+    invisible: bool,
+    invisible_scheme: Literal["auto", "videoseal", "pixelseal", "chunkyseal"],
     as_json: bool,
 ) -> None:
-    """Identify supported provenance and visible AI marks in video."""
+    """Identify supported provenance, visible AI marks, and optional public invisible marks in video."""
     from dataclasses import asdict
 
     from remove_ai_watermarks.video import identify_video
@@ -2179,6 +2166,8 @@ def cmd_video_identify(
             check_visible=not no_visible,
             check_audio=audio,
             audio_scheme=audio_scheme,
+            check_invisible=invisible,
+            invisible_scheme=invisible_scheme,
         )
     except (OSError, ImportError, RuntimeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
@@ -2210,6 +2199,14 @@ def cmd_video_identify(
             console.print(f"  Audio streams: {statuses}")
         else:
             console.print("  Audio streams: none found")
+    if invisible:
+        inv_details = (
+            ", ".join(f"{d.scheme}={d.status}" for d in report.invisible_detections)
+            or report.invisible_watermark_status
+        )
+        console.print(f"  Public frame watermark checks: {inv_details}")
+    else:
+        console.print("  Public frame watermark checks: not checked")
     if report.recommended_recipe is not None:
         console.print(f"  Recommended recipe: {report.recommended_recipe}")
     if report.invisible_watermark_hints:
@@ -2266,7 +2263,10 @@ def cmd_video_metadata(
             raise SystemExit(1)
         return
     if result.remaining:
-        console.print(f"  FAILED: {len(result.remaining)} AI metadata marker(s) survived in {result.output}")
+        console.print(
+            f"  FAILED: {len(result.remaining)} AI metadata marker(s) could not be removed; "
+            f"nothing was written to {result.output}"
+        )
         console.print(f"    still present: {', '.join(sorted(result.remaining))}")
         raise SystemExit(1)
     console.print(f"  AI metadata stripped -> {result.output}")
@@ -2278,10 +2278,13 @@ def _video_profile_label(profile: str) -> str:
     from remove_ai_watermarks.video_seedance import SEEDANCE_EXPERIMENTAL_PROFILE
 
     labels = {
-        "seedance-experimental": "the experimental Seedance profile",
-        SEEDANCE_EXPERIMENTAL_PROFILE: "the experimental Seedance profile",
-        "wan21-synthid-experimental": "the experimental CUDA 3D Wan 2.1 SynthID profile",
-        "wan21-seedance-experimental": "the experimental CUDA 3D Wan 2.1 Seedance profile",
+        "seedance": "the Seedance profile",
+        "seedance-experimental": "the Seedance profile",
+        SEEDANCE_EXPERIMENTAL_PROFILE: "the Seedance profile",
+        "wan21-synthid": "the 3D Wan 2.1 SynthID profile",
+        "wan21-synthid-experimental": "the 3D Wan 2.1 SynthID profile",
+        "wan21-seedance": "the 3D Wan 2.1 Seedance profile",
+        "wan21-seedance-experimental": "the 3D Wan 2.1 Seedance profile",
     }
     return labels.get(profile, "the calibrated SynthID-removal profile")
 
@@ -2297,7 +2300,10 @@ def _print_video_audio_status(
     verification_scope: tuple[str, ...] = (),
     quality_passed: bool | None = None,
 ) -> None:
-    """Report the audio disposition and public-decoder scope on video all outputs."""
+    """Report the audio disposition and public-decoder scope on video outputs."""
+    if audio_status is None:
+        _print_video_audio_unverified()
+        return
     scope_suffix = (
         f" (public decoders: {', '.join(verification_scope)}; "
         "proprietary audio schemes such as SynthID are not checked locally)"
@@ -2320,12 +2326,30 @@ def _print_video_audio_status(
         )
     else:
         _print_video_audio_unverified()
+    for caveat in getattr(audio_status, "caveats", ()):
+        console.print(f"  Audio note: {caveat}")
 
 
 @cmd_video.command("invisible")
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @_video_output_option
 @_video_invisible_options
+@_video_encoder_option
+@click.option(
+    "--audio-invisible/--no-audio-invisible",
+    default=None,
+    help=(
+        "Clean SynthID or compatible audio watermarks on the output audio track(s) when present (automatic by default)."
+    ),
+)
+@_audio_vendor_option(flag="--audio-vendor", help_text="Known audio vendor when metadata was stripped.")
+@click.option(
+    "--audio-stream",
+    "audio_streams",
+    type=click.IntRange(min=0),
+    multiple=True,
+    help="Restrict audio processing to specific zero-based audio stream ordinals (repeatable).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit the regeneration result as JSON.")
 def cmd_video_invisible(
     source: Path,
@@ -2333,37 +2357,50 @@ def cmd_video_invisible(
     profile: VideoInvisibleProfile,
     quality: Literal["delivery", "master"],
     noise_std: float,
-    long_side: int,
-    fps: float,
-    keep_fps: bool,
-    temporal_stabilize: bool,
-    batch_size: int,
-    seed: int,
-    device: str,
-    as_json: bool,
+    fps: float | None = None,
+    low_memory: bool = False,
+    batch_size: int = 4,
+    seed: int = 0,
+    device: str = "auto",
+    encoder: str = "software",
+    audio_invisible: bool | None = None,
+    audio_vendor: AudioVendor = "auto",
+    audio_streams: tuple[int, ...] = (),
+    as_json: bool = False,
 ) -> None:
     """Regenerate video pixels with an explicitly selected profile."""
 
-    from remove_ai_watermarks.video import remove_video_invisible
+    from remove_ai_watermarks.video import UnknownVideoSourceError, remove_video_invisible
 
     if not as_json:
         _banner()
         console.print(f"  Regenerating {source.name} with the {profile} profile...")
     try:
+        inv_extra: dict[str, Any] = {"low_memory": True} if low_memory else {}
+        if encoder != "software":
+            inv_extra["encoder"] = encoder
+        if audio_invisible is not None:
+            inv_extra["include_audio_invisible"] = audio_invisible
+        if audio_vendor != "auto":
+            inv_extra["audio_vendor"] = audio_vendor
+        if audio_streams:
+            inv_extra["audio_streams"] = audio_streams
         result = remove_video_invisible(
             source,
             output,
             profile=profile,
             quality=quality,
             noise_std=noise_std,
-            long_side=long_side,
-            fps=None if keep_fps else fps,
+            fps=fps,
             batch_size=batch_size,
             seed=seed,
             device=device,
-            temporal_stabilize=temporal_stabilize,
+            **inv_extra,
         )
-    except (OSError, RuntimeError, ValueError) as e:
+    except UnknownVideoSourceError as e:
+        click.echo(f"  {e} No output written.", err=True)
+        raise SystemExit(EXIT_NO_INVISIBLE_SIGNAL) from e
+    except (OSError, ImportError, RuntimeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
 
     if as_json:
@@ -2375,13 +2412,19 @@ def cmd_video_invisible(
         f"(not a per-file verification): {result.width}x{result.height}, "
         f"{result.total_frames} frames at {result.fps:.4g} fps -> {result.output}"
     )
-    _print_video_audio_unverified()
+    _print_video_audio_status(
+        getattr(result, "audio", None),
+        getattr(result, "audio_processed_streams", ()),
+        getattr(result, "audio_verification_scope", ()),
+        getattr(result, "audio_quality_passed", None),
+    )
 
 
 @cmd_video.command("visible")
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @_video_output_option
 @_video_visible_options
+@_video_encoder_option
 @click.option("--strip-metadata/--keep-metadata", default=True, help="Strip AI metadata from the transcoded output.")
 @click.option("--trim-bumper", is_flag=True, help="Detect and trim a trailing full-screen static AI outro bumper.")
 @click.option("--json", "as_json", is_flag=True, help="Emit the visible removal result as JSON.")
@@ -2394,6 +2437,7 @@ def cmd_video_visible(
     strip_metadata: bool,
     trim_bumper: bool,
     as_json: bool,
+    encoder: str = "software",
 ) -> None:
     """Remove a temporally stable visible AI wordmark from video."""
 
@@ -2406,6 +2450,8 @@ def cmd_video_visible(
         vis_extra: dict[str, Any] = {}
         if trim_bumper:
             vis_extra["trim_bumper"] = True
+        if encoder != "software":
+            vis_extra["encoder"] = encoder
         result = remove_video_visible(
             source,
             output,
@@ -2524,6 +2570,7 @@ def cmd_video_erase(
     help="Opt into lossy video-pixel regeneration with the selected profile.",
 )
 @_video_invisible_options
+@_video_encoder_option
 @_video_audio_invisible_options
 @click.option("--trim-bumper", is_flag=True, help="Detect and trim a trailing full-screen static AI outro bumper.")
 @click.option("--json", "as_json", is_flag=True, help="Emit the complete video cleaning result as JSON.")
@@ -2533,39 +2580,41 @@ def cmd_video_all(
     mark: str,
     backend: str,
     temporal_consistency: bool,
-    invisible: bool,
+    invisible: bool | Literal["auto"],
     profile: VideoInvisibleProfile,
     quality: Literal["delivery", "master"],
     noise_std: int | float,
-    long_side: int,
-    fps: float,
-    keep_fps: bool,
-    temporal_stabilize: bool,
-    batch_size: int,
-    seed: int,
-    device: str,
-    audio_invisible: bool,
-    audio_scheme: AudioScheme,
-    audio_method: AudioMethod,
-    audio_force: bool,
-    audio_allow_unverified: bool,
-    audio_allow_positive: bool,
-    audio_allow_quality_override: bool,
-    audio_streams: tuple[int, ...],
-    audio_vendor: AudioVendor,
-    trim_bumper: bool,
-    as_json: bool,
+    fps: float | None = None,
+    low_memory: bool = False,
+    batch_size: int = 4,
+    seed: int = 0,
+    device: str = "auto",
+    audio_invisible: bool | Literal["auto"] | None = None,
+    audio_scheme: AudioScheme = "auto",
+    audio_method: AudioMethod = "auto",
+    audio_force: bool = False,
+    audio_allow_unverified: bool = False,
+    audio_streams: tuple[int, ...] = (),
+    audio_vendor: AudioVendor = "auto",
+    trim_bumper: bool | Literal["auto"] = False,
+    encoder: str = "software",
+    as_json: bool = False,
+    source_vendor: str | None = None,
+    allow_unknown_source: bool = False,
 ) -> None:
     """Remove stable visible marks, AI metadata, and optional pixel/audio marks from video."""
 
     from remove_ai_watermarks.video import remove_video_all
 
+    eff_audio_stage = audio_invisible is not False and (
+        bool(audio_invisible) or (audio_invisible is None and bool(invisible)) or audio_vendor != "auto"
+    )
     if not as_json:
         _banner()
         stage_parts = ["visible marks"]
         if invisible:
             stage_parts.append(profile)
-        if audio_invisible or audio_vendor != "auto":
+        if eff_audio_stage:
             stage_parts.append(f"audio ({audio_scheme})")
         stage_parts.append("verified AI metadata")
         stages = " + ".join(stage_parts)
@@ -2573,7 +2622,15 @@ def cmd_video_all(
     try:
         all_extra: dict[str, Any] = {}
         if trim_bumper:
-            all_extra["trim_bumper"] = True
+            all_extra["trim_bumper"] = trim_bumper
+        if low_memory:
+            all_extra["low_memory"] = True
+        if encoder != "software":
+            all_extra["encoder"] = encoder
+        if source_vendor is not None:
+            all_extra["source_vendor"] = source_vendor
+        if allow_unknown_source:
+            all_extra["allow_unknown_source"] = True
         result = remove_video_all(
             source,
             output,
@@ -2584,19 +2641,15 @@ def cmd_video_all(
             invisible_profile=profile,
             invisible_quality=quality,
             noise_std=float(noise_std),
-            long_side=long_side,
-            fps=None if keep_fps else fps,
+            fps=fps,
             batch_size=batch_size,
             seed=seed,
             device=device,
-            temporal_stabilize=temporal_stabilize,
             include_audio_invisible=audio_invisible,
             audio_scheme=audio_scheme,
             audio_method=audio_method,
             audio_force=audio_force,
             audio_allow_unverified=audio_allow_unverified,
-            audio_allow_positive=audio_allow_positive,
-            audio_allow_quality_override=audio_allow_quality_override,
             audio_vendor=audio_vendor,
             audio_streams=audio_streams or None,
             **all_extra,
@@ -2627,11 +2680,13 @@ def cmd_video_all(
         console.print(
             f"  Video pixels: regenerated with {_video_profile_label(resolved_profile)} (not a per-file verification)"
         )
+    elif invisible is True:
+        console.print("  Video pixels: not regenerated, the model is unknown; name it with --profile")
     _print_video_audio_status(
-        result.audio,
-        result.audio_processed_streams,
-        result.audio_verification_scope,
-        result.audio_quality_passed,
+        getattr(result, "audio", None),
+        getattr(result, "audio_processed_streams", ()),
+        getattr(result, "audio_verification_scope", ()),
+        getattr(result, "audio_quality_passed", None),
     )
 
 
@@ -2658,6 +2713,7 @@ def cmd_video_all(
     help="Opt into lossy video-pixel regeneration with the selected profile in all mode.",
 )
 @_video_invisible_options
+@_video_encoder_option
 @_video_audio_invisible_options
 @click.option("--json", "as_json", is_flag=True, help="Emit the video batch summary as JSON.")
 def cmd_video_batch(
@@ -2667,27 +2723,24 @@ def cmd_video_batch(
     mark: str,
     backend: str,
     temporal_consistency: bool,
-    invisible: bool,
+    invisible: bool | Literal["auto"],
     profile: VideoInvisibleProfile,
     quality: Literal["delivery", "master"],
     noise_std: float,
-    long_side: int,
-    fps: float,
-    keep_fps: bool,
-    temporal_stabilize: bool,
-    batch_size: int,
-    seed: int,
-    device: str,
-    audio_invisible: bool,
-    audio_scheme: AudioScheme,
-    audio_method: AudioMethod,
-    audio_force: bool,
-    audio_allow_unverified: bool,
-    audio_allow_positive: bool,
-    audio_allow_quality_override: bool,
-    audio_streams: tuple[int, ...],
-    audio_vendor: AudioVendor,
-    as_json: bool,
+    fps: float | None = None,
+    low_memory: bool = False,
+    batch_size: int = 4,
+    seed: int = 0,
+    device: str = "auto",
+    audio_invisible: bool | Literal["auto"] | None = None,
+    audio_scheme: AudioScheme = "auto",
+    audio_method: AudioMethod = "auto",
+    audio_force: bool = False,
+    audio_allow_unverified: bool = False,
+    audio_streams: tuple[int, ...] = (),
+    audio_vendor: AudioVendor = "auto",
+    encoder: str = "software",
+    as_json: bool = False,
 ) -> None:
     """Process every supported video in a directory."""
     from dataclasses import asdict
@@ -2698,6 +2751,9 @@ def cmd_video_batch(
         _banner()
         console.print(f"  Processing video directory {directory} in {mode} mode...")
     try:
+        batch_extra: dict[str, Any] = {"low_memory": True} if low_memory else {}
+        if encoder != "software":
+            batch_extra["encoder"] = encoder
         result = remove_video_batch(
             directory,
             output_dir,
@@ -2709,21 +2765,18 @@ def cmd_video_batch(
             invisible_profile=profile,
             invisible_quality=quality,
             noise_std=noise_std,
-            long_side=long_side,
-            fps=None if keep_fps else fps,
+            fps=fps,
             batch_size=batch_size,
             seed=seed,
             device=device,
-            temporal_stabilize=temporal_stabilize,
             include_audio_invisible=audio_invisible,
             audio_scheme=audio_scheme,
             audio_method=audio_method,
             audio_force=audio_force,
             audio_allow_unverified=audio_allow_unverified,
-            audio_allow_positive=audio_allow_positive,
-            audio_allow_quality_override=audio_allow_quality_override,
             audio_vendor=audio_vendor,
             audio_streams=audio_streams or None,
+            **batch_extra,
         )
     except (OSError, ImportError, RuntimeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
@@ -2754,8 +2807,23 @@ def cmd_video_batch(
     )
     if result.invisible_removed:
         console.print(f"  Video pixel regeneration: applied to {result.invisible_removed} file(s)")
-    if result.processed and not audio_invisible:
-        _print_video_audio_unverified()
+    succeeded = [item.audio for item in result.items if item.error is None]
+    for status in ("detected", "unverified", "not_detected"):
+        audio_cleaned = sum(a.stream_action == "processed" and a.watermark_status == status for a in succeeded)
+        if audio_cleaned:
+            console.print(
+                f"  Audio watermark: {status.upper()}; processed audio stream(s) on {audio_cleaned} file(s) "
+                "(proprietary audio schemes such as SynthID are not checked locally)"
+            )
+    copied_unverified = sum(
+        a.stream_action == "copied_if_present" and a.watermark_status == "unverified" for a in succeeded
+    )
+    if copied_unverified:
+        console.print(
+            f"  Audio watermark: UNVERIFIED; source audio copied unchanged if present on {copied_unverified} file(s)"
+        )
+    for caveat in dict.fromkeys(note for a in succeeded for note in a.caveats):
+        console.print(f"  Audio note: {caveat}")
     if result.failed:
         raise SystemExit(1)
 
@@ -2853,7 +2921,7 @@ def cmd_text_metadata(
     )
 
 
-_TextBackend = Literal["transformers", "mlx", "ollama"]
+_TextBackend = Literal["transformers", "mlx", "ollama", "api"]
 
 
 class _TextRewriteOptions(TypedDict, total=False):
@@ -2871,22 +2939,89 @@ def _text_rewrite_options(
     backend: _TextBackend,
     model: str | None,
     ollama_url: str | None,
+    ollama_timeout: float | None,
     seed: int,
     allow_partial: bool,
     strict_residual: bool,
+    rewrite_spans: bool,
+    api_url: str | None = None,
+    api_key_env: str | None = None,
+    api_timeout: float | None = None,
+    verifier_model: str | None = None,
 ) -> _TextRewriteOptions:
-    from remove_ai_watermarks.text import DEFAULT_TEXT_REWRITER_MODEL, verify_text_rewrite_facts
+    from remove_ai_watermarks.text import default_text_rewriter_model, verify_text_rewrite_facts
 
+    if backend != "api":
+        if api_url is not None:
+            raise click.UsageError("--api-url requires --rewriter-backend api")
+        if api_key_env is not None:
+            raise click.UsageError("--api-key-env requires --rewriter-backend api")
+        if api_timeout is not None:
+            raise click.UsageError("--api-timeout requires --rewriter-backend api")
+        if verifier_model is not None:
+            raise click.UsageError("--verifier-model requires --rewriter-backend api")
     if backend != "ollama":
         if ollama_url is not None:
             raise click.UsageError("--ollama-url requires --rewriter-backend ollama")
+        if ollama_timeout is not None:
+            raise click.UsageError("--ollama-timeout requires --rewriter-backend ollama")
         if strict_residual:
             raise click.UsageError("--strict-residual requires --rewriter-backend ollama")
+        if rewrite_spans:
+            raise click.UsageError("--rewrite-spans requires --rewriter-backend ollama")
+
+    def _guard_unchanged(
+        rewriter: Callable[[tuple[str, ...]], tuple[str, ...]], label: str
+    ) -> Callable[[tuple[str, ...]], tuple[str, ...]]:
+        if allow_partial:
+            return rewriter
+
+        def wrapped(original: tuple[str, ...]) -> tuple[str, ...]:
+            candidate = rewriter(original)
+            if any(left == right for left, right in zip(original, candidate, strict=True)):
+                raise RuntimeError(f"{label} returned an unchanged prose span. Use --allow-partial to retain it.")
+            return candidate
+
+        return wrapped
+
+    if backend == "api":
+        import os
+
+        if not model or not model.strip():
+            raise click.UsageError("--rewriter-backend api requires an explicit --rewriter-model")
+        if not api_url or not api_url.strip():
+            raise click.UsageError("--rewriter-backend api requires an explicit --api-url")
+        api_key: str | None = None
+        if api_key_env is not None:
+            env_name = api_key_env.strip()
+            if not env_name:
+                raise click.UsageError("--api-key-env must be a nonempty environment variable name")
+            api_key = os.environ.get(env_name, "").strip() or None
+            if api_key is None:
+                raise click.UsageError(f"Environment variable {env_name!r} is not set or empty")
+
+        from remove_ai_watermarks.text_api import build_text_api_verified_rewriter
+
+        callbacks = build_text_api_verified_rewriter(
+            base_url=api_url,
+            model=model,
+            api_key=api_key,
+            verifier_model=verifier_model,
+            timeout=90.0 if api_timeout is None else api_timeout,
+            seed=seed,
+        )
+        return {
+            "allow_partial": allow_partial,
+            "document_rewriter": _guard_unchanged(callbacks["document_rewriter"], "Text API"),
+            "document_validator": callbacks["document_validator"],
+            "document_repairer": callbacks["document_repairer"],
+        }
+    if backend != "ollama":
         return {
             "seed": seed,
             "allow_partial": allow_partial,
             "rewriter_backend": backend,
-            "rewriter_model": DEFAULT_TEXT_REWRITER_MODEL if model is None else model,
+            "rewriter_model": default_text_rewriter_model(backend) if model is None else model,
         }
     if not model or not model.strip():
         raise click.UsageError("--rewriter-backend ollama requires an explicit --rewriter-model")
@@ -2903,32 +3038,35 @@ def _text_rewrite_options(
     from remove_ai_watermarks.text_api import build_text_api_document_rewriters, build_text_api_strict_residual_rewriter
 
     limit_field = "max_tokens"
+    timeout = 185 if ollama_timeout is None else ollama_timeout
     if strict_residual:
         return {
             **build_text_api_strict_residual_rewriter(
-                base_url=base_url, model=model, seed=seed, completion_token_field=limit_field
+                base_url=base_url,
+                model=model,
+                seed=seed,
+                completion_token_field=limit_field,
+                timeout=timeout,
+                initial_rewrite_style="standard" if rewrite_spans else "sentence",
             )
         }
     rewrite, _ = build_text_api_document_rewriters(
         base_url=base_url,
         model=model,
-        rewrite_style="sentence",
+        rewrite_style="standard" if rewrite_spans else "sentence",
         structured_output=True,
         disable_reasoning=True,
         max_completion_tokens=2048,
         completion_token_field=limit_field,
-        timeout=185,
+        timeout=timeout,
         temperature=0,
         seed=seed,
     )
 
-    def rewrite_document(original: tuple[str, ...]) -> tuple[str, ...]:
-        candidate = rewrite(original)
-        if not allow_partial and any(left == right for left, right in zip(original, candidate, strict=True)):
-            raise RuntimeError("Local Ollama returned an unchanged prose span. Use --allow-partial to retain it.")
-        return candidate
-
-    return {"document_rewriter": rewrite_document, "document_validator": verify_text_rewrite_facts}
+    return {
+        "document_rewriter": _guard_unchanged(rewrite, "Local Ollama"),
+        "document_validator": verify_text_rewrite_facts,
+    }
 
 
 @cmd_text.command("invisible")
@@ -2938,13 +3076,32 @@ def _text_rewrite_options(
 @click.option("--allow-partial", is_flag=True, help="Keep rejected prose unchanged and report partial regeneration.")
 @click.option(
     "--rewriter-backend",
-    type=click.Choice(["transformers", "mlx", "ollama"]),
+    type=click.Choice(["transformers", "mlx", "ollama", "api"]),
     default="transformers",
     show_default=True,
 )
 @click.option("--rewriter-model", help="Checkpoint path or model ID for the selected backend.")
 @click.option("--ollama-url", help="Local Ollama Chat Completions base URL (default: http://127.0.0.1:11434/v1).")
+@click.option(
+    "--ollama-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    help="Ollama timeout per request in seconds (default: 185).",
+)
 @click.option("--strict-residual", is_flag=True, help="With Ollama, regenerate retained sentences in a second pass.")
+@click.option(
+    "--rewrite-spans", is_flag=True, help="With Ollama, allow sentence boundaries to change within prose spans."
+)
+@click.option("--api-url", help="OpenAI-compatible Chat Completions base URL for --rewriter-backend api.")
+@click.option("--api-key-env", help="Environment variable holding the bearer API key for --rewriter-backend api.")
+@click.option(
+    "--api-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    help="API timeout per request in seconds (default: 90).",
+)
+@click.option(
+    "--verifier-model",
+    help="Model ID for LLM semantic verification with --rewriter-backend api (default: --rewriter-model).",
+)
 def cmd_text_invisible(
     source: Path,
     output: Path | None,
@@ -2953,7 +3110,13 @@ def cmd_text_invisible(
     rewriter_backend: _TextBackend,
     rewriter_model: str | None,
     ollama_url: str | None,
+    ollama_timeout: float | None,
     strict_residual: bool,
+    rewrite_spans: bool,
+    api_url: str | None,
+    api_key_env: str | None,
+    api_timeout: float | None,
+    verifier_model: str | None,
 ) -> None:
     """Remove statistical token watermarks by regenerating unlocked prose spans."""
     from remove_ai_watermarks.text import remove_text_invisible
@@ -2964,7 +3127,20 @@ def cmd_text_invisible(
         result = remove_text_invisible(
             source,
             output,
-            **_text_rewrite_options(rewriter_backend, rewriter_model, ollama_url, seed, allow_partial, strict_residual),
+            **_text_rewrite_options(
+                rewriter_backend,
+                rewriter_model,
+                ollama_url,
+                ollama_timeout,
+                seed,
+                allow_partial,
+                strict_residual,
+                rewrite_spans,
+                api_url=api_url,
+                api_key_env=api_key_env,
+                api_timeout=api_timeout,
+                verifier_model=verifier_model,
+            ),
         )
     except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
@@ -2992,23 +3168,48 @@ def cmd_text_invisible(
 @click.option("--allow-partial", is_flag=True, help="Keep rejected prose unchanged and report partial regeneration.")
 @click.option(
     "--rewriter-backend",
-    type=click.Choice(["transformers", "mlx", "ollama"]),
+    type=click.Choice(["transformers", "mlx", "ollama", "api"]),
     default="transformers",
     show_default=True,
 )
 @click.option("--rewriter-model", help="Checkpoint path or model ID for the selected backend.")
 @click.option("--ollama-url", help="Local Ollama Chat Completions base URL (default: http://127.0.0.1:11434/v1).")
+@click.option(
+    "--ollama-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    help="Ollama timeout per request in seconds (default: 185).",
+)
 @click.option("--strict-residual", is_flag=True, help="With Ollama, regenerate retained sentences in a second pass.")
+@click.option(
+    "--rewrite-spans", is_flag=True, help="With Ollama, allow sentence boundaries to change within prose spans."
+)
+@click.option("--api-url", help="OpenAI-compatible Chat Completions base URL for --rewriter-backend api.")
+@click.option("--api-key-env", help="Environment variable holding the bearer API key for --rewriter-backend api.")
+@click.option(
+    "--api-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    help="API timeout per request in seconds (default: 90).",
+)
+@click.option(
+    "--verifier-model",
+    help="Model ID for LLM semantic verification with --rewriter-backend api (default: --rewriter-model).",
+)
 def cmd_text_all(
     source: Path,
-    output: Path | None,
-    invisible: bool,
-    seed: int,
-    allow_partial: bool,
-    rewriter_backend: _TextBackend,
-    rewriter_model: str | None,
-    ollama_url: str | None,
-    strict_residual: bool,
+    output: Path | None = None,
+    invisible: bool = False,
+    seed: int = 0,
+    allow_partial: bool = False,
+    rewriter_backend: _TextBackend = "transformers",
+    rewriter_model: str | None = None,
+    ollama_url: str | None = None,
+    ollama_timeout: float | None = None,
+    strict_residual: bool = False,
+    rewrite_spans: bool = False,
+    api_url: str | None = None,
+    api_key_env: str | None = None,
+    api_timeout: float | None = None,
+    verifier_model: str | None = None,
 ) -> None:
     """Strip deterministic text provenance and optionally regenerate prose spans."""
     from remove_ai_watermarks.text import remove_text_all
@@ -3017,7 +3218,19 @@ def cmd_text_all(
         raise click.UsageError("--allow-partial requires --invisible")
     if strict_residual and not invisible:
         raise click.UsageError("--strict-residual requires --invisible")
-    if not invisible and (rewriter_backend != "transformers" or rewriter_model is not None or ollama_url is not None):
+    if rewrite_spans and not invisible:
+        raise click.UsageError("--rewrite-spans requires --invisible")
+    if ollama_timeout is not None and not invisible:
+        raise click.UsageError("--ollama-timeout requires --invisible")
+    if not invisible and (
+        rewriter_backend != "transformers"
+        or rewriter_model is not None
+        or ollama_url is not None
+        or api_url is not None
+        or api_key_env is not None
+        or api_timeout is not None
+        or verifier_model is not None
+    ):
         raise click.UsageError("Rewriter backend/model options require --invisible")
     _banner()
     stages = (
@@ -3031,7 +3244,20 @@ def cmd_text_all(
             source,
             output,
             include_invisible=invisible,
-            **_text_rewrite_options(rewriter_backend, rewriter_model, ollama_url, seed, allow_partial, strict_residual),
+            **_text_rewrite_options(
+                rewriter_backend,
+                rewriter_model,
+                ollama_url,
+                ollama_timeout,
+                seed,
+                allow_partial,
+                strict_residual,
+                rewrite_spans,
+                api_url=api_url,
+                api_key_env=api_key_env,
+                api_timeout=api_timeout,
+                verifier_model=verifier_model,
+            ),
         )
     except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
@@ -3094,7 +3320,7 @@ def cmd_identify(ctx: click.Context, source: Path, no_visible: bool, as_json: bo
         ctx.invoke(
             cmd_audio_identify,
             source=source,
-            check_invisible=not no_visible,
+            no_invisible=no_visible,
             stream=0,
             as_json=as_json,
             scheme="auto",
@@ -3104,7 +3330,9 @@ def cmd_identify(ctx: click.Context, source: Path, no_visible: bool, as_json: bo
         ctx.invoke(cmd_text_identify, source=source, as_json=as_json)
         return
 
-    source = _validate_image(source)
+    # No _validate_image() here (matching cmd_metadata): Click enforces exists=True,
+    # _unreadable_input_exit validates container readability, and identify legitimately
+    # inspects GIF/TIFF/DNG/JXL/BMP containers without polluting --json stdout.
     report = identify(source, check_visible=not no_visible, check_invisible=not no_visible)
 
     if as_json:
@@ -3218,9 +3446,8 @@ def _resolve_preset(
     backend: str,
 ) -> tuple[bool, str, bool]:
     eff_force = force or preset == "deep-clean"
-    eff_backend = "auto" if preset in {"balanced", "deep-clean"} and backend == "cv2" else backend
     lossless_only = preset == "lossless-fast" and not force
-    return eff_force, eff_backend, lossless_only
+    return eff_force, backend, lossless_only
 
 
 # ── Combined "all" mode ──
@@ -3235,16 +3462,12 @@ def _resolve_preset(
 @_pipeline_option
 @_seed_option
 @_hf_token_option
-@_humanize_option
 @_max_resolution_option
 @_controlnet_scale_option
-@_unsharp_option
 @_adaptive_polish_option
 @_tile_options
 @_force_option
 @_cpu_offload_option
-@_text_manifest_option
-@_fidelity_anchor_option
 @click.pass_context
 @_pixels_required
 def cmd_all(
@@ -3259,8 +3482,6 @@ def cmd_all(
     pipeline: str,
     seed: int | None,
     hf_token: str | None,
-    humanize: float,
-    unsharp: float,
     max_resolution: int,
     controlnet_scale: float,
     adaptive_polish: bool | None,
@@ -3269,8 +3490,6 @@ def cmd_all(
     tile_overlap: int,
     force: bool,
     cpu_offload: bool,
-    text_manifest: Path | None,
-    fidelity_anchor: bool,
 ) -> None:
     """Remove ALL watermarks: visible + invisible + metadata.
 
@@ -3282,14 +3501,19 @@ def cmd_all(
     If invisible watermark deps are not installed, skips step 2 with a warning.
     """
     from remove_ai_watermarks.text import TEXT_EXTENSIONS
-    from remove_ai_watermarks.video import VIDEO_EXTENSIONS
+    from remove_ai_watermarks.video import VIDEO_EXTENSIONS, video_vendor_is_known
 
     eff_force, eff_backend, lossless_only = _resolve_preset(preset, force=force, backend=backend)
 
     suffix = source.suffix.lower()
     if suffix in VIDEO_EXTENSIONS:
         mapped_audio_vendor: AudioVendor = vendor if vendor in AUDIO_VENDORS else "auto"  # type: ignore[assignment]
-        run_vid_inv = False if lossless_only else bool(eff_force or vendor not in (None, "auto"))
+        vid_inv_mode: bool | Literal["auto"] = (
+            False if lossless_only else (True if (eff_force or video_vendor_is_known(vendor)) else "auto")
+        )
+        vid_audio_mode: bool | Literal["auto"] = (
+            False if lossless_only else (True if (eff_force or mapped_audio_vendor != "auto") else "auto")
+        )
         ctx.invoke(
             cmd_video_all,
             source=source,
@@ -3297,28 +3521,25 @@ def cmd_all(
             mark="auto",
             backend=eff_backend,
             temporal_consistency=True,
-            invisible=run_vid_inv,
-            profile="auto" if run_vid_inv else "synthid",
+            invisible=vid_inv_mode,
+            profile="auto",
             quality="delivery",
             noise_std=DEFAULT_VIDEO_SYNTHID_NOISE_STD,
-            long_side=DEFAULT_VIDEO_SYNTHID_LONG_SIDE,
-            fps=DEFAULT_VIDEO_SYNTHID_FPS,
-            keep_fps=run_vid_inv,
-            temporal_stabilize=True,
+            fps=None,
             batch_size=4,
-            seed=(seed or 0) if run_vid_inv else 0,
+            seed=(seed or 0) if vid_inv_mode else 0,
             device="auto",
-            audio_invisible=not lossless_only,
+            audio_invisible=vid_audio_mode,
             audio_scheme="auto",
             audio_method="auto",
             audio_force=eff_force,
             audio_allow_unverified=False,
-            audio_allow_positive=False,
-            audio_allow_quality_override=False,
             audio_streams=(),
             audio_vendor=mapped_audio_vendor,
-            trim_bumper=False,
+            trim_bumper="auto" if not lossless_only else False,
             as_json=False,
+            source_vendor=None if vendor in (None, "auto") else vendor,
+            allow_unknown_source=eff_force,
         )
         return
     if suffix in AUDIO_EXTENSIONS:
@@ -3330,15 +3551,13 @@ def cmd_all(
             invisible=not lossless_only,
             force=eff_force,
             allow_unverified=False,
-            allow_positive=False,
-            allow_quality_override=False,
             verify=True,
             stream=0,
             keep_standard=True,
+            low_memory=False,
             as_json=False,
             method="auto",
-            bandwidth=str(AUDIO_BANDWIDTHS_KBPS[-1]),
-            vocoder_device="cpu",
+            vocoder_device="auto",
             vendor=mapped_vendor,
             scheme="auto",
         )
@@ -3417,8 +3636,6 @@ def cmd_all(
                 pipeline=pipeline,
                 seed=seed,
                 hf_token=hf_token,
-                humanize=humanize,
-                unsharp=unsharp,
                 adaptive_polish=adaptive_polish,
                 max_resolution=max_resolution,
                 controlnet_conditioning_scale=controlnet_scale,
@@ -3426,8 +3643,6 @@ def cmd_all(
                 tile=tile,
                 tile_size=tile_size,
                 tile_overlap=tile_overlap,
-                text_manifest=text_manifest,
-                fidelity_anchor=fidelity_anchor,
             ),
             force=force,
             progress=progress,
@@ -3505,19 +3720,21 @@ def _batch_engine(mode: str, options: InvisibleOptions) -> object | None:
     help="Output directory (default: <dir>_clean/).",
 )
 @click.option(
-    "--mode", type=click.Choice(["visible", "invisible", "metadata", "all"]), default="visible", help="Processing mode."
+    "--mode",
+    type=click.Choice(["visible", "invisible", "metadata", "all"]),
+    default="all",
+    show_default=True,
+    help="Processing mode.",
 )
 @_preset_option
 @_strength_option
 @_visible_backend_option
 @_visible_sensitivity_option
-@_humanize_option
 @_all_vendor_option
 @_pipeline_option
 @_seed_option
 @_hf_token_option
 @_max_resolution_option
-@_unsharp_option
 @_controlnet_scale_option
 @_adaptive_polish_option
 @_tile_options
@@ -3538,8 +3755,6 @@ def cmd_batch(
     hf_token: str | None,
     backend: str,
     sensitivity: str,
-    humanize: float,
-    unsharp: float,
     max_resolution: int,
     controlnet_scale: float,
     adaptive_polish: bool | None,
@@ -3558,8 +3773,6 @@ def cmd_batch(
     if output_dir is None:
         output_dir = directory.parent / (directory.name + "_clean")
 
-    if preset is not None and ctx.get_parameter_source("mode") == click.core.ParameterSource.DEFAULT:
-        mode = "all"
     eff_force, eff_backend, lossless_only = _resolve_preset(preset, force=force, backend=backend)
 
     entries = sorted(p for p in directory.iterdir() if p.is_file())
@@ -3607,8 +3820,6 @@ def cmd_batch(
             pipeline=pipeline,
             seed=seed,
             hf_token=hf_token,
-            humanize=humanize,
-            unsharp=unsharp,
             adaptive_polish=adaptive_polish,
             max_resolution=max_resolution,
             controlnet_conditioning_scale=controlnet_scale,
@@ -3663,6 +3874,7 @@ def cmd_batch(
                 console.print(f"  Post-removal validation unavailable for {unvalidated} output(s).")
 
     mapped_av_vendor: AudioVendor = vendor if vendor in AUDIO_VENDORS else "auto"  # type: ignore[assignment]
+    named_vendor = None if vendor in (None, "auto") else vendor
     non_image_total = len(videos) + len(audios) + len(texts)
     if non_image_total:
         prog_ctx: Any = (
@@ -3672,24 +3884,32 @@ def cmd_batch(
         )
         with prog_ctx as bar:
             if videos:
-                from remove_ai_watermarks.video import remove_video_batch, remove_video_invisible
+                from remove_ai_watermarks.video import (
+                    UnknownVideoSourceError,
+                    remove_video_batch,
+                    remove_video_invisible,
+                    video_vendor_is_known,
+                )
 
                 if mode == "invisible":
-                    from remove_ai_watermarks.video_invisible import is_available as vae_ok
-                    from remove_ai_watermarks.video_invisible import load_video_vae_runtime
-
-                    shared_vae = load_video_vae_runtime() if vae_ok() and len(videos) > 1 else None
                     for vp in videos:
                         try:
                             remove_video_invisible(
                                 vp,
                                 output_dir / vp.name,
                                 profile="auto",
-                                fps=None,
                                 seed=seed or 0,
-                                _runtime=shared_vae,
+                                source_vendor=named_vendor,
+                                allow_unknown_source=eff_force,
                             )
                             processed += 1
+                        except UnknownVideoSourceError as exc:
+                            # Keep the output directory complete, like the image batch.
+                            import shutil
+
+                            shutil.copyfile(vp, output_dir / vp.name)
+                            processed += 1
+                            console.print(f"  {exc}")
                         except Exception as exc:
                             errors += 1
                             if ctx.obj.get("verbose"):
@@ -3697,8 +3917,15 @@ def cmd_batch(
                         if bar is not None:
                             bar.update(1)
                 else:
-                    run_vid_inv = bool(
-                        mode == "all" and not lossless_only and (eff_force or vendor not in (None, "auto"))
+                    vid_inv_mode: bool | Literal["auto"] = (
+                        False
+                        if (mode != "all" or lossless_only)
+                        else (True if (eff_force or video_vendor_is_known(vendor)) else "auto")
+                    )
+                    vid_audio_batch: bool | Literal["auto"] = (
+                        False
+                        if (mode != "all" or lossless_only)
+                        else (True if (eff_force or mapped_av_vendor != "auto") else "auto")
                     )
                     v_res = remove_video_batch(
                         directory,
@@ -3706,13 +3933,15 @@ def cmd_batch(
                         mode=mode,  # type: ignore[arg-type]
                         mark="auto",
                         backend=eff_backend,
-                        include_invisible=run_vid_inv,
-                        invisible_profile="auto" if run_vid_inv else "synthid",
-                        fps=None if run_vid_inv else DEFAULT_VIDEO_SYNTHID_FPS,
-                        seed=(seed or 0) if run_vid_inv else 0,
-                        include_audio_invisible=(mode == "all" and not lossless_only),
+                        include_invisible=vid_inv_mode,
+                        invisible_profile="auto",
+                        seed=(seed or 0) if vid_inv_mode else 0,
+                        include_audio_invisible=vid_audio_batch,
                         audio_force=eff_force,
                         audio_vendor=mapped_av_vendor,
+                        trim_bumper="auto" if (mode == "all" and not lossless_only) else False,
+                        source_vendor=named_vendor,
+                        allow_unknown_source=eff_force,
                     )
                     processed += v_res.processed
                     errors += v_res.failed

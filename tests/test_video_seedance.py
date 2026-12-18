@@ -85,9 +85,9 @@ def test_rejects_in_place_processing_and_other_containers(tmp_path):
     with pytest.raises(ValueError, match="distinct output"):
         raiw.remove_video_seedance_experimental(source, source)
     assert source.read_bytes() == payload
-    other = tmp_path / "owned.mov"
-    other.write_bytes(payload)
-    with pytest.raises(ValueError, match="MP4 input"):
+    other = tmp_path / "owned.wmv"
+    other.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
+    with pytest.raises(ValueError, match="Unsupported video format"):
         raiw.remove_video_seedance_experimental(other)
 
 
@@ -167,6 +167,55 @@ def _fake_model(monkeypatch):
         "_reconstruct",
         lambda source, _runtime, size: (cv2.resize(frame, size) for frame in seedance._frames(source)),
     )
+
+
+@pytest.mark.parametrize(
+    ("quality", "transfer", "geometry", "output_suffix", "encoder", "restored"),
+    [
+        ("delivery", "bt709", (1080, 1920), ".mp4", "software", True),
+        ("master", "bt709", (1080, 1920), ".mp4", "software", False),
+        ("delivery", "smpte2084", (1080, 1920), ".mp4", "software", False),
+        ("delivery", "bt709", (1920, 1080), ".mp4", "software", False),
+        ("delivery", "bt709", (1080, 1920), ".mov", "software", False),
+        ("delivery", "bt709", (1080, 1920), ".mp4", "auto", False),
+    ],
+)
+def test_portrait_sdr_delivery_uses_reconstructed_frames(
+    tmp_path, monkeypatch, quality, transfer, geometry, output_suffix, encoder, restored
+):
+    source = tmp_path / "source.mp4"
+    source.touch()
+    output = tmp_path / f"out{output_suffix}"
+    _fake_model(monkeypatch)
+    monkeypatch.setattr(seedance, "_reconstruct", lambda *_, **__: iter(()))
+    profile = VideoEncodeProfile(pixel_format="yuv420p10le", color_transfer=transfer, component_depth=10)
+    monkeypatch.setattr(seedance, "probe_video_encode_profile", lambda _: profile)
+    monkeypatch.setattr(seedance, "validate_experimental_mp4_source", lambda *_, **__: (*geometry, 24.0, (0.0,)))
+    monkeypatch.setattr(seedance, "_verify_isobmff_timing", lambda *_: None)
+    restored_frames = iter(())
+    preparation = []
+
+    def encode(_frames, actual_source, intermediate, _fps, _timestamps, **kwargs):
+        preparation.append(intermediate)
+        assert actual_source == source
+        assert kwargs == {"crf": 18, "encoder": "software"}
+
+    def restore(actual_source, intermediate):
+        assert actual_source == source
+        assert preparation == [intermediate]
+        return restored_frames
+
+    def finalize(frames, _source, _master, staged, **_kwargs):
+        assert (frames is restored_frames) is restored
+        staged.write_bytes(b"video")
+        return _metrics()
+
+    monkeypatch.setattr(seedance, "_encode_frames", encode)
+    monkeypatch.setattr(seedance, "_restore_delivery_frames", restore, raising=False)
+    monkeypatch.setattr(seedance, "_finalize_experimental_output", finalize)
+    seedance.regenerate_seedance(source, output, quality=quality, device="cpu", encoder=encoder)
+    assert len(preparation) == int(restored)
+    assert output.read_bytes() == b"video"
 
 
 def _audio(path: Path) -> tuple[bytes, list[dict]]:
@@ -314,7 +363,7 @@ def test_all_runs_visible_before_seedance_and_reports_selected_profile(tmp_path,
         invisible_quality="master",
         device="cpu",
     )
-    assert result.invisible_profile == "seedance-experimental"
+    assert result.invisible_profile == "seedance"
     assert result.invisible_removed
     assert result.visible_mark == "seedance"
     assert calls[0][1] == {"quality": "master", "device": "cpu", "runtime": None}
@@ -327,7 +376,7 @@ def test_all_runs_visible_before_seedance_and_reports_selected_profile(tmp_path,
     [
         {"invisible_profile": "unknown", "include_invisible": True},
         {"invisible_profile": "seedance-experimental"},
-        {"include_invisible": True, "invisible_quality": "master"},
+        {"include_invisible": True, "invisible_profile": "synthid", "invisible_quality": "master"},
         {"include_invisible": True, "invisible_profile": "seedance-experimental", "noise_std": 0.5},
     ],
 )
@@ -343,13 +392,13 @@ def test_invalid_pipeline_profile_options_fail_before_visible_stage(tmp_path, mo
     assert output.read_bytes() == b"previous output"
 
 
-def test_seedance_batch_reuses_runtime_and_rejects_other_containers(tmp_path, monkeypatch):
+def test_seedance_batch_reuses_runtime_across_supported_containers(tmp_path, monkeypatch):
     from remove_ai_watermarks import video, video_invisible
 
     directory = tmp_path / "videos"
     directory.mkdir()
     payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-    for name in ("one.mp4", "two.mp4", "unsupported.mov"):
+    for name in ("one.mp4", "two.mp4", "three.mov"):
         (directory / name).write_bytes(payload)
     runtime = SimpleNamespace(model="stabilityai/sd-vae-ft-mse", requested_device="cpu")
     loaded, used = [], []
@@ -375,12 +424,11 @@ def test_seedance_batch_reuses_runtime_and_rejects_other_containers(tmp_path, mo
         invisible_profile="seedance-experimental",
         device="cpu",
     )
-    assert result.processed == 2
-    assert result.failed == 1
+    assert result.processed == 3
+    assert result.failed == 0
     assert loaded == [{"model": "stabilityai/sd-vae-ft-mse", "device": "cpu"}]
-    assert used == [{"device": "cpu", "quality": "delivery", "runtime": runtime}] * 2
-    assert "MP4 input" in result.items[-1].error
-    assert not (result.output_directory / "unsupported.mov").exists()
+    assert used == [{"device": "cpu", "quality": "delivery", "runtime": runtime}] * 3
+    assert (result.output_directory / "three.mov").exists()
 
 
 @pytest.mark.parametrize("command", ["invisible", "all", "batch"])
@@ -422,11 +470,11 @@ def test_cli_forwards_profile_quality_and_names_experiment(tmp_path, monkeypatch
     result = CliRunner().invoke(main, args)
     assert result.exit_code == (2 if command == "batch" else 0), result.output
     prefix = "" if command == "invisible" else "invisible_"
-    assert calls[0][prefix + "profile"] == "seedance-experimental"
+    assert calls[0][prefix + "profile"] == "seedance"
     assert calls[0][prefix + "quality"] == "master"
     assert calls[0]["device"] == "cpu"
     if command != "batch":
-        assert "experimental Seedance profile" in result.output
+        assert "Seedance profile" in result.output
         assert "calibrated SynthID" not in result.output
 
 

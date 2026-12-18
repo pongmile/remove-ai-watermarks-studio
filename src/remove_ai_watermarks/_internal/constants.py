@@ -7,12 +7,13 @@ from typing import Literal, get_args
 
 from remove_ai_watermarks._internal._generated_c2pa_soft_bindings import C2PA_SOFT_BINDING_ROWS
 
-AudioScheme = Literal["audioseal", "wavmark", "perth", "silentcipher", "silentcipher16", "all", "auto"]
-AudioProfile = Literal["spectral", "encodec", "combined", "bigvgan", "mimi", "focalcodec", "dac", "snac"]
-AudioMethod = Literal["auto", "spectral", "encodec", "combined", "bigvgan", "mimi", "focalcodec", "dac", "snac"]
+AudioScheme = Literal["audioseal", "wavmark", "perth", "silentcipher", "all", "auto"]
+AudioProfile = Literal["spectral", "encodec", "combined", "dac", "snac"]
+AudioMethod = Literal["auto", "spectral", "encodec", "combined", "dac", "snac"]
 AudioVendor = Literal[
     "auto",
     "google",
+    "producer",
     "elevenlabs",
     "suno",
     "udio",
@@ -21,6 +22,13 @@ AudioVendor = Literal[
     "meta",
     "resemble",
     "microsoft",
+    "mirelo",
+    "inworld",
+    "bytedance",
+    "amazon",
+    "xai",
+    "alibaba",
+    "minimax",
 ]
 AUDIO_VENDORS: tuple[AudioVendor, ...] = get_args(AudioVendor)
 AUDIO_SCHEMES: tuple[AudioScheme, ...] = (
@@ -28,7 +36,6 @@ AUDIO_SCHEMES: tuple[AudioScheme, ...] = (
     "wavmark",
     "perth",
     "silentcipher",
-    "silentcipher16",
     "all",
     "auto",
 )
@@ -36,40 +43,74 @@ AUDIO_PROFILES: tuple[AudioProfile, ...] = (
     "spectral",
     "encodec",
     "combined",
-    "bigvgan",
-    "mimi",
-    "focalcodec",
     "dac",
     "snac",
 )
 AUDIO_METHODS: tuple[AudioMethod, ...] = ("auto", *AUDIO_PROFILES)
-AUDIO_VOCODER_DEVICES: tuple[Literal["cpu", "mps", "cuda"], ...] = ("cpu", "mps", "cuda")
+AudioDevice = Literal["auto", "cpu", "mps", "cuda"]
+AUDIO_VOCODER_DEVICES: tuple[AudioDevice, ...] = ("auto", "cpu", "mps", "cuda")
 AUDIO_BANDWIDTHS_KBPS: tuple[int, ...] = (6, 12, 24)
 AUDIO_EXTENSIONS: tuple[str, ...] = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".aac", ".mka")
-AUDIO_OUTPUT_EXTENSIONS: tuple[str, ...] = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus")
-AUDIO_LOSSY_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".m4a", ".ogg", ".opus"})
+AUDIO_OUTPUT_EXTENSIONS: tuple[str, ...] = AUDIO_EXTENSIONS
+AUDIO_OPUS_EXTENSIONS: frozenset[str] = frozenset({".ogg", ".oga", ".opus"})
+AUDIO_LOSSY_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".m4a", *AUDIO_OPUS_EXTENSIONS, ".aac"})
 
 ISOBMFF_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v"})
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({*ISOBMFF_VIDEO_EXTENSIONS, ".mkv", ".webm", ".avi", ".flv"})
 
-WanExperimentalProfile = Literal["wan21-synthid-experimental", "wan21-seedance-experimental"]
-WAN_EXPERIMENTAL_PROFILES: tuple[WanExperimentalProfile, ...] = (
+WanProfile = Literal["wan21-synthid", "wan21-seedance"]
+WAN_PROFILES: tuple[WanProfile, ...] = get_args(WanProfile)
+WanExperimentalProfile = Literal[
+    "wan21-synthid",
+    "wan21-seedance",
     "wan21-synthid-experimental",
     "wan21-seedance-experimental",
-)
-WAN_SUPPORTED_EXTENSIONS: frozenset[str] = ISOBMFF_VIDEO_EXTENSIONS
+]
+WAN_EXPERIMENTAL_PROFILES: tuple[WanExperimentalProfile, ...] = get_args(WanExperimentalProfile)
+WAN_SUPPORTED_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS
 VideoInvisibleProfile = Literal[
     "auto",
     "synthid",
+    "seedance",
+    "wan21-synthid",
+    "wan21-seedance",
     "seedance-experimental",
     "wan21-synthid-experimental",
     "wan21-seedance-experimental",
 ]
-VIDEO_INVISIBLE_PROFILES: tuple[VideoInvisibleProfile, ...] = (
-    "auto",
-    "synthid",
-    "seedance-experimental",
-    *WAN_EXPERIMENTAL_PROFILES,
+VIDEO_INVISIBLE_PROFILES: tuple[str, ...] = ("auto", "synthid", "seedance", *WAN_PROFILES)
+VIDEO_VISIBLE_MARKS: tuple[str, ...] = (
+    "sora",
+    "veo",
+    "dreamina",
+    "jimeng",
+    "jimeng_pill",
+    "seedance",
+    "doubao",
+    "dola",
+    "hailuo",
+    "vidu",
+    "wan",
+    "qwen",
+    "yuanbao",
+    "baidu",
+    "runninghub",
+    "microsoft",
+    "pixverse",
+    "luma",
+    "heygen",
+    "sync_labs",
+    "tiktok_ai",
+    "runway",
+    "higgsfield",
+    "generic_ai_label",
+    "kling",
 )
+VIDEO_PROFILE_ALIASES: dict[str, str] = {
+    "seedance-experimental": "seedance",
+    "wan21-synthid-experimental": "wan21-synthid",
+    "wan21-seedance-experimental": "wan21-seedance",
+}
 VideoEncoder = Literal["software", "auto", "videotoolbox", "nvenc"]
 VIDEO_ENCODERS: tuple[VideoEncoder, ...] = get_args(VideoEncoder)
 AllPreset = Literal["lossless-fast", "balanced", "deep-clean"]
@@ -122,6 +163,8 @@ class C2paAiVendor:
     synthid_requires_watermark_action: bool = False
     signer_platform: str | None = None
     raw_signer_platforms: tuple[tuple[bytes, str], ...] = ()
+    # False for a re-signing service: its claim-generator name never names the platform.
+    generator_names_platform: bool = True
 
 
 def _vendor(
@@ -135,6 +178,7 @@ def _vendor(
     synthid_requires_watermark_action: bool = False,
     signer_platform: str | None = None,
     raw_signer_platforms: tuple[tuple[bytes, str], ...] = (),
+    generator_names_platform: bool = True,
 ) -> C2paAiVendor:
     token = issuer.encode() if isinstance(issuer, str) else issuer
     return C2paAiVendor(
@@ -147,7 +191,20 @@ def _vendor(
         synthid_requires_watermark_action=synthid_requires_watermark_action,
         signer_platform=signer_platform,
         raw_signer_platforms=raw_signer_platforms,
+        generator_names_platform=generator_names_platform,
     )
+
+
+GOOGLE_FLOW_MUSIC_PLATFORM = "Google Flow Music"
+
+
+def watermark_platform_text(platform: str | None) -> str:
+    """Lowercased platform label for watermark inference; empty when it implies no mark.
+
+    Google Flow Music names Google as its vendor, but a music product is no evidence
+    of a Gemini sparkle or of video SynthID.
+    """
+    return "" if platform is None or platform == GOOGLE_FLOW_MUSIC_PLATFORM else platform.lower()
 
 
 # Order is product priority when a manifest mentions more than one organization.
@@ -194,8 +251,8 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     _vendor(b"Eleven Labs", "ElevenLabs", "ElevenLabs", "ElevenLabs"),
     # fal signs as "fal - Features & Labels Inc." (common name "fal.ai"); "fal-ai" is
     # its claim-generator and software-agent prefix, which only the byte fallback reads.
-    _vendor(b"Features & Labels", "fal.ai", "fal.ai", "fal.ai", asserts_ai=True),
-    _vendor(b"fal-ai", "fal.ai", "fal.ai", "fal.ai", asserts_ai=True),
+    _vendor(b"Features & Labels", "fal.ai", "fal", "fal.ai", asserts_ai=True),
+    _vendor(b"fal-ai", "fal.ai", "fal", "fal.ai", asserts_ai=True),
     _vendor(b"Bria", "Bria Artificial Intelligence", "Bria AI", "Bria", asserts_ai=True),
     # Ideogram signs its downloads' Content Credentials with "Ideogram, Inc"; the
     # issuer token is the org prefix (same substring-match class as "Bria" in
@@ -203,9 +260,15 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     # uploads 2026-08-08 that identify reported as unknown-signer C2PA.
     _vendor(b"Ideogram", "Ideogram", "Ideogram", "Ideogram", asserts_ai=True),
     _vendor(b"xAI Grok Imagine", "xAI Grok Imagine", "xAI Grok Imagine", "xAI", asserts_ai=True),
-    _vendor(b"Producer.ai", "Producer.ai", "Producer.ai", "Producer.ai", asserts_ai=True),
-    _vendor(b"Synchronicity Labs", "Sync Labs", "Sync Labs", "Sync Labs", asserts_ai=True),
-    _vendor(b"pixelbin.io", "PixelBin.io", "PixelBin.io", "PixelBin.io"),
+    # The signer keeps its original name; the product is now Google Flow Music.
+    _vendor(b"Producer.ai", "Producer.ai", GOOGLE_FLOW_MUSIC_PLATFORM, "Producer.ai", asserts_ai=True),
+    _vendor(b"Synchronicity Labs", "Sync Labs", "sync. labs", "Sync Labs", asserts_ai=True),
+    _vendor(b"PixVerse", "PixVerse", "PixVerse", "PixVerse", asserts_ai=True),
+    _vendor(b"Suno Inc", "Suno", "Suno", "Suno", asserts_ai=True),
+    _vendor(b"Udio", "Udio", "Udio", "Udio", asserts_ai=True),
+    _vendor(b"Mirelo", "Mirelo AI", "Mirelo", "Mirelo", asserts_ai=True),
+    _vendor(b"Inworld", "Inworld AI", "Inworld AI", "Inworld AI", asserts_ai=True),
+    _vendor(b"pixelbin.io", "PixelBin.io", "Pixelbin", "PixelBin.io"),
     # This signature names only SPRING's legal entity, not a product. Preserve
     # that signer identity without guessing which product produced a file.
     _vendor(b"SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING"),
@@ -264,11 +327,36 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     # conformance list spells the organization "Runway AI, Inc".
     _vendor(b"RUNWAY AI, INC.", "Runway", "Runway", "Runway"),
     _vendor(b"Runway AI, Inc", "Runway", "Runway", "Runway"),
-    # Topaz Labs and CyberLink PhotoDirector sign both AI-enhanced exports (which
-    # record compositeWithTrainedAlgorithmicMedia) and non-AI edits, so identity
+    _vendor(b"Pruna AI", "Pruna AI", "Pruna AI", "Pruna AI", asserts_ai=True),
+    _vendor(b"Kling AI", "Kuaishou (Kling AI)", "Kuaishou Kling AI", "Kling AI", asserts_ai=True),
+    # Topaz Labs, CyberLink PhotoDirector, Autoenhance.ai, vivo Albums, and Pixelcut
+    # sign both AI-enhanced exports (recording compositeWithTrainedAlgorithmicMedia /
+    # trainedAlgorithmicMedia) and non-AI edits or camera captures, so signer identity
     # alone never asserts AI origin (asserts_ai=False, matching Adobe and Canva).
     _vendor(b"Topaz Labs", "Topaz Labs", "Topaz Labs", "Topaz"),
-    _vendor(b"PhotoDirector", "CyberLink PhotoDirector", "CyberLink PhotoDirector", "CyberLink"),
+    _vendor(b"CyberLink", "CyberLink PhotoDirector", "CyberLink PhotoDirector", "CyberLink"),
+    _vendor(b"PhotoDirector", "CyberLink PhotoDirector", "CyberLink PhotoDirector", "PhotoDirector"),
+    _vendor(b"AUTOENHANCE.AI", "Autoenhance.ai", "Autoenhance.ai", "Autoenhance.ai"),
+    _vendor(b"vivo Mobile Communication", "vivo", "vivo", "vivo"),
+    _vendor(b"Pixelcut", "Pixelcut", "Pixelcut", "Pixelcut"),
+    _vendor(b"Meta Platforms", "Meta Platforms", "Meta AI", "Meta Platforms"),
+    _vendor(b"Meta Media Foundation", "Meta Media Foundation", "Meta AI", "Meta Media Foundation"),
+    # Services that re-sign other vendors' model output (signer organizations as
+    # spelled; Lumo's certificate reads "Lumo Image Service"). Each declares its AI
+    # step through the digital source type, so the identity asserts nothing. Kept
+    # last among the named platforms; docs/module-internals.md explains why.
+    _vendor(b"Picsart", "Picsart", "Picsart", "Picsart", generator_names_platform=False),
+    _vendor(b"Magnific", "Magnific", "Magnific", "Magnific", generator_names_platform=False),
+    _vendor(b"Perfect Corp", "Perfect Corp.", "Perfect Corp.", "Perfect Corp.", generator_names_platform=False),
+    _vendor(b"Lumo", "Lumo", "Lumo", "Lumo", generator_names_platform=False),
+    # ScaleUp's Nova app (ScaleUp Yazilim Hizmetleri certificate), an app over an
+    # unnamed model. Its claim generator "Nova" would also name Amazon Nova, so only
+    # the signer names the platform.
+    _vendor(b"ScaleUp", "ScaleUp", "Nova (ScaleUp)", "ScaleUp", generator_names_platform=False),
+    # Runware API signs generated media under "Runware Ltd" (common_name "Runware")
+    # over multiple underlying models; kept with the re-signing services so a
+    # generating vendor in the chain still wins.
+    _vendor(b"Runware", "Runware", "Runware", "Runware", generator_names_platform=False),
     _vendor(b"Truepic", "Truepic", None, None),
 )
 
@@ -305,16 +393,46 @@ C2PA_CLAIM_GENERATOR_PLATFORMS: tuple[tuple[str, str], ...] = (
     ("adobe_firefly", "Adobe Firefly"),
     ("firefly", "Adobe Firefly"),
     ("dreamina", "ByteDance Dreamina"),
-    ("pippit", "ByteDance Pippit AI"),
+    ("pippit", "ByteDance Pippit"),
     ("dola", "ByteDance Dola"),
-    ("sync labs", "Sync Labs"),
-    ("pixelbin.io", "PixelBin.io"),
+    ("sync labs", "sync. labs"),
+    ("pixelbin.io", "Pixelbin"),
+    ("higgsfield intone", "Higgsfield AI"),
     ("higgsfield ai", "Higgsfield AI"),
+    ("intone", "Higgsfield AI"),
+    ("genjutsu", "Higgsfield AI"),
+    ("producer_ai", GOOGLE_FLOW_MUSIC_PLATFORM),
+    ("mirelo", "Mirelo"),
+    ("inworld ai", "Inworld AI"),
+    ("inworld", "Inworld AI"),
+    ("meta_ai", "Meta AI"),
+    ("meta ai", "Meta AI"),
+    ("seed audio", "ByteDance Seed Audio"),
+    ("seed-tts", "ByteDance Seed Audio"),
+    ("vibevoice", "Microsoft VibeVoice"),
+    ("vibe voice", "Microsoft VibeVoice"),
+    ("cosyvoice", "Alibaba Qwen"),
+    ("cozyvoice", "Alibaba Qwen"),
+    ("qwen audio", "Alibaba Qwen"),
+    ("qwen-tts", "Alibaba Qwen"),
+    ("nova sonic", "Amazon Bedrock (Nova)"),
+    ("sonilo", "Sonilo"),
+    ("flux.3", "Black Forest Labs (FLUX)"),
+    ("flux 3", "Black Forest Labs (FLUX)"),
+    ("flux.2", "Black Forest Labs (FLUX)"),
+    ("flux.1", "Black Forest Labs (FLUX)"),
+    ("happy horse", "Alibaba Tongyi (Wan, HappyHorse)"),
+    ("happyhorse", "Alibaba Tongyi (Wan, HappyHorse)"),
     ("recraft.ai", "Recraft"),
     ("topaz labs image api", "Topaz Labs"),
     ("tiktok ad creative toolbox", "TikTok Ad Creative Toolbox"),
     ("fastvid", "FastVid"),
+    ("ks-c2pa-service", "Kuaishou Kling AI"),
+    ("pruna ai", "Pruna AI"),
     ("capcut", "CapCut (C2PA signer)"),
+)
+C2PA_NON_AI_SIGNER_LABELS: frozenset[str] = frozenset(
+    {*(label for _, label in C2PA_SIGNER_PLATFORMS), "CapCut (C2PA signer)"}
 )
 
 C2PA_AI_TOOLS = {
@@ -330,6 +448,20 @@ C2PA_AI_TOOLS = {
         ("Dreamina", "Dreamina"),
         ("Pippit", "Pippit"),
         ("Dola", "Dola"),
+        ("FLUX.3", "FLUX.3"),
+        ("FLUX 3", "FLUX.3"),
+        ("FLUX.2", "FLUX.2"),
+        ("FLUX.1", "FLUX.1"),
+        ("Intone", "Higgsfield Intone"),
+        ("Genjutsu", "Higgsfield Genjutsu"),
+        ("HappyHorse", "HappyHorse"),
+        ("Happy Horse", "HappyHorse"),
+        ("Seed Audio", "Seed Audio"),
+        ("VibeVoice", "VibeVoice"),
+        ("CosyVoice", "CosyVoice"),
+        ("Nova Sonic", "Nova Sonic"),
+        ("Inworld", "Inworld TTS"),
+        ("Mirelo", "Mirelo SFX"),
         ("TIKTOK AD Creative Toolbox", "TikTok Ad Creative Toolbox"),
     )
 }
@@ -366,6 +498,8 @@ _C2PA_SOFT_BINDING_LABEL_OVERRIDES = {
     b"com.aiwatermark.pixelseal": "AIWatermark PixelSeal",
     b"com.aiwatermark.videoseal": "AIWatermark VideoSeal",
     b"com.aiwatermark.audioseal": "AIWatermark AudioSeal",
+    b"no.incremental.jeevo.videoseal": "Jeevo VideoSeal",
+    b"no.incremental.jeevo.audioseal": "Jeevo AudioSeal",
     b"ai.trufo": "Trufo PawPrint",
     b"app.overlai": "Overlai",
     b"com.markany": "MarkAny",
@@ -375,6 +509,20 @@ _C2PA_SOFT_BINDING_LABEL_OVERRIDES = {
     b"ai.contentlens": "ContentLens",
     b"io.iscc": "ISCC (content code)",
 }
+
+C2PA_VENDOR_SOFT_BINDING_PREFIXES: tuple[C2paSoftBindingAlgorithm, ...] = (
+    C2paSoftBindingAlgorithm(
+        identifier=0,
+        algorithm="com.suno.fingerprint",
+        kind="fingerprint",
+        decoded_media_types=("audio/*",),
+        encoded_media_types=("audio/*",),
+        display_label="Suno Audio Fingerprint",
+        date_entered="",
+        resolution_apis=(),
+        deprecated=False,
+    ),
+)
 
 C2PA_SOFT_BINDING_REGISTRY = tuple(C2paSoftBindingAlgorithm(*row) for row in C2PA_SOFT_BINDING_ROWS)
 

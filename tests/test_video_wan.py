@@ -78,8 +78,9 @@ def test_cuda_device_guard_rejects_non_cuda_and_missing_gpu(monkeypatch):
         wan.resolve_wan_device("auto")
 
 
-def test_pad_and_run_wan_enforces_16px_spatial_and_4k_plus_1_temporal_grid():
+def test_pad_and_run_wan_enforces_16px_spatial_and_4k_plus_1_temporal_grid(monkeypatch):
     pytest.importorskip("torch")
+    monkeypatch.setattr(wan, "anchor_low_freq_color", lambda _src, cand: cand)
     calls = []
 
     class FakePipe:
@@ -147,7 +148,9 @@ def test_complete_wan_pipeline_preserves_timestamps_audio_and_geometry(tmp_path,
     assert result.profile == profile
     assert result.experimental is True
     assert result.quality == quality
-    assert result.noise_std == pytest.approx(0.38 if profile == "wan21-synthid-experimental" else 0.12)
+    assert result.noise_std == pytest.approx(
+        wan.WAN21_SYNTHID_STRENGTH if profile == "wan21-synthid-experimental" else wan.WAN21_SEEDANCE_STRENGTH
+    )
     assert probe_video_timestamps(output) == timestamps
     assert (result.width, result.height) == (70, 50)
     assert result.total_frames == 6
@@ -168,9 +171,9 @@ def test_validation_rejects_hdr_odd_dims_wrong_runtime_and_2d_vae_flags(tmp_path
             invisible_profile="wan21-synthid-experimental",
             long_side=768,
         )
-    other = tmp_path / "owned.webm"
-    other.write_bytes(b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm")
-    with pytest.raises(ValueError, match=r"requires one of: \.m4v, \.mov, \.mp4"):
+    other = tmp_path / "owned.wmv"
+    other.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
+    with pytest.raises(ValueError, match=r"Unsupported video format"):
         raiw.remove_video_wan_experimental(other)
 
     bad_runtime = wan.VideoWanRuntime(
@@ -228,19 +231,17 @@ def test_cli_routes_wan21_profiles_and_prints_experimental_label(tmp_path, monke
         ],
     )
     assert res.exit_code == 0, res.output
-    assert calls[0]["profile"] == profile
+    assert calls[0]["profile"] == profile.removesuffix("-experimental")
     assert calls[0]["quality"] == "master"
     assert calls[0]["seed"] == 9
     expected_label = (
-        "experimental CUDA 3D Wan 2.1 SynthID profile"
-        if profile == "wan21-synthid-experimental"
-        else "experimental CUDA 3D Wan 2.1 Seedance profile"
+        "3D Wan 2.1 SynthID profile" if profile == "wan21-synthid-experimental" else "3D Wan 2.1 Seedance profile"
     )
     assert expected_label in res.output
     assert "calibrated SynthID" not in res.output
 
 
-def test_wan_batch_reuses_wan_runtime_across_isobmff_items(tmp_path, monkeypatch):
+def test_wan_batch_reuses_wan_runtime_across_supported_containers(tmp_path, monkeypatch):
     directory = tmp_path / "clips"
     directory.mkdir()
     payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
@@ -277,14 +278,14 @@ def test_wan_batch_reuses_wan_runtime_across_isobmff_items(tmp_path, monkeypatch
         seed=5,
         device="cuda",
     )
-    assert batch_res.processed == 3
-    assert batch_res.failed == 1
+    assert batch_res.processed == 4
+    assert batch_res.failed == 0
     assert loaded == [{"device": "cuda"}]
     assert (
         used
         == [
             {
-                "profile": "wan21-seedance-experimental",
+                "profile": "wan21-seedance",
                 "device": "cuda",
                 "quality": "master",
                 "seed": 5,
@@ -293,13 +294,13 @@ def test_wan_batch_reuses_wan_runtime_across_isobmff_items(tmp_path, monkeypatch
                 "runtime": runtime,
             }
         ]
-        * 3
+        * 4
     )
-    assert "requires one of: .m4v, .mov, .mp4" in (batch_res.items[-1].error or "")
 
 
-def test_pad_and_run_wan_sliding_windows_crossfade_long_clips_smoothly():
+def test_pad_and_run_wan_sliding_windows_crossfade_long_clips_smoothly(monkeypatch):
     calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(wan, "anchor_low_freq_color", lambda _src, cand: cand)
 
     class WindowPipe:
         def __call__(self, **kwargs):
@@ -343,11 +344,12 @@ def test_pad_and_run_wan_sliding_windows_crossfade_long_clips_smoothly():
 def test_auto_video_profile_routes_bytedance_and_google_across_cuda_and_cpu(tmp_path, monkeypatch):
     source = _source_mp4(tmp_path, width=64, height=48, frames=6)
 
-    # 1. On CPU (no CUDA): ByteDance -> seedance-experimental; Google -> synthid
+    # 1. On CPU (no CUDA and no MPS): ByteDance -> seedance; Google -> synthid
     monkeypatch.setattr(wan, "is_available", lambda: True)
     import torch
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     defaults = {
         "device": "auto",
         "quality": "delivery",
@@ -366,7 +368,7 @@ def test_auto_video_profile_routes_bytedance_and_google_across_cuda_and_cpu(tmp_
             **defaults,
             detected_metadata={"issuer": "ByteDance", "ai_tool": "Dreamina"},
         )
-        == "seedance-experimental"
+        == "seedance"
     )
     assert (
         video._resolve_video_invisible_profile(
@@ -378,7 +380,40 @@ def test_auto_video_profile_routes_bytedance_and_google_across_cuda_and_cpu(tmp_
         == "synthid"
     )
 
-    # 2. On CUDA: ByteDance -> wan21-seedance-experimental; Google -> wan21-synthid-experimental
+    # 2. On Apple Silicon MPS with >= 16 GiB RAM: routes to wan21-*; < 16 GiB falls back to 2D
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: False)
+    assert (
+        video._resolve_video_invisible_profile(
+            "auto",
+            source,
+            **defaults,
+            detected_metadata={"issuer": "ByteDance", "ai_tool": "Dreamina"},
+        )
+        == "wan21-seedance"
+    )
+    assert (
+        video._resolve_video_invisible_profile(
+            "auto",
+            source,
+            **defaults,
+            detected_metadata={"issuer": "Google LLC", "synthid_watermark": "present"},
+        )
+        == "wan21-synthid"
+    )
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: True)
+    assert (
+        video._resolve_video_invisible_profile(
+            "auto",
+            source,
+            **defaults,
+            detected_metadata={"issuer": "Google LLC", "synthid_watermark": "present"},
+        )
+        == "synthid"
+    )
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: False)
+
+    # 3. On CUDA: ByteDance -> wan21-seedance; Google -> wan21-synthid
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: True)
     monkeypatch.setattr(
@@ -393,7 +428,7 @@ def test_auto_video_profile_routes_bytedance_and_google_across_cuda_and_cpu(tmp_
             **defaults,
             detected_metadata={"issuer": "BytePlus (ByteDance)"},
         )
-        == "wan21-seedance-experimental"
+        == "wan21-seedance"
     )
     assert (
         video._resolve_video_invisible_profile(
@@ -402,7 +437,7 @@ def test_auto_video_profile_routes_bytedance_and_google_across_cuda_and_cpu(tmp_
             **defaults,
             detected_metadata={"issuer": "Google LLC"},
         )
-        == "wan21-synthid-experimental"
+        == "wan21-synthid"
     )
 
 
@@ -438,20 +473,15 @@ def test_wan_preflight_budget_bf16_guard_and_strength_field(tmp_path, monkeypatc
         wan.resolve_wan_device("auto")
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
 
-    # 2. Frame-pixel / host-RAM budget & VRAM floor & auto 720p cap
-    frames_decoded = []
-    monkeypatch.setattr(wan, "_frames", lambda p: (frames_decoded.append(p), iter(()))[1])
+    # 2. High-res (8K) and 1080p clips are accepted (1080p-guided restoration removes artificial >4K/duration caps)
     monkeypatch.setattr(
         wan,
         "validate_experimental_mp4_source",
-        lambda *_a, **_k: (3840, 2160, 24.0, tuple(range(10))),
+        lambda *_a, **_k: (7680, 4320, 24.0, tuple(range(10000))),
     )
-    with pytest.raises(ValueError, match="frame area"):
-        wan.regenerate_wan_experimental(source, output)
-    assert frames_decoded == []
-    assert wan.can_run_wan_on_source(source, device="auto") is False
+    assert wan.can_run_wan_on_source(source, device="auto", for_auto=True) is True
+    assert wan.can_run_wan_on_source(source, device="auto", for_auto=False) is True
 
-    # 1080p is accepted for both auto and explicit wan21-* within total budget, while >1080p is rejected
     monkeypatch.setattr(
         wan,
         "validate_experimental_mp4_source",
@@ -479,14 +509,22 @@ def test_wan_preflight_budget_bf16_guard_and_strength_field(tmp_path, monkeypatc
     )
     assert wan.can_run_wan_on_source(source, device="auto", for_auto=True) is False
 
-    # Explicit device='mps' works for wan21-* (for_auto=False); --profile auto (for_auto=True) skips MPS.
+    # Apple Silicon MPS works for both explicit wan21-* and --profile auto when host RAM >= 16 GiB.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: False)
+    assert wan.resolve_wan_device("auto") == "mps"
+    assert wan.can_run_wan_on_source(source, device="mps", for_auto=False) is True
+    assert wan.can_run_wan_on_source(source, device="mps", for_auto=True) is True
+    assert wan.can_run_wan_on_source(source, device="auto", for_auto=True) is True
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: True)
     assert wan.can_run_wan_on_source(source, device="mps", for_auto=False) is True
     assert wan.can_run_wan_on_source(source, device="mps", for_auto=True) is False
-    assert wan._effective_chunk_frames(193, 17, width=1920, height=1080, resolved_device="cuda") == 81
-    assert wan._effective_chunk_frames(193, 17, width=1280, height=720, resolved_device="mps") == 81
-    assert wan._effective_chunk_frames(193, 17, width=1280, height=720, resolved_device="cuda") == 193
+    assert wan.can_run_wan_on_source(source, device="auto", for_auto=True) is False
+    monkeypatch.setattr(wan, "_system_ram_below", lambda _limit: False)
+    assert wan._effective_window_schedule(193, 17, width=1920, height=1080, resolved_device="cuda") == (81, 17)
+    assert wan._effective_window_schedule(193, 17, width=1280, height=720, resolved_device="mps") == (17, 5)
+    assert wan._effective_window_schedule(193, 17, width=1280, height=720, resolved_device="cuda") == (193, 17)
 
     # Unknown component_depth=None must be rejected by validate_experimental_mp4_source
     from remove_ai_watermarks import video_seedance
@@ -635,7 +673,7 @@ def test_wan_supports_mov_pcm_and_m4v_aac_containers_end_to_end(tmp_path, monkey
             detected_metadata={"issuer": "Google LLC"},
             runtime=runtime,
         )
-        == "wan21-synthid-experimental"
+        == "wan21-synthid"
     )
 
     out_direct = tmp_path / f"direct_out{suffix}"
@@ -660,8 +698,133 @@ def test_wan_supports_mov_pcm_and_m4v_aac_containers_end_to_end(tmp_path, monkey
         _invisible_runtime=runtime,
     )
     assert res_all.output == out_all
-    assert res_all.invisible_profile == "wan21-synthid-experimental"
+    assert res_all.invisible_profile == "wan21-synthid"
     assert out_all.is_file()
+
+
+def test_chunked_sdpa_matches_unchunked_attention() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    gen = torch.Generator().manual_seed(7)
+    q = torch.randn((1, 25, 4, 16), generator=gen, dtype=torch.float32)
+    k = torch.randn((1, 30, 4, 16), generator=gen, dtype=torch.float32)
+    v = torch.randn((1, 30, 4, 16), generator=gen, dtype=torch.float32)
+    mask = torch.zeros((1, 1, 25, 30), dtype=torch.float32)
+    mask[..., :, -5:] = -1e4
+
+    expected = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=mask,
+        dropout_p=0.0,
+        is_causal=False,
+    ).transpose(1, 2)
+    got_chunked = wan._chunked_sdpa(q, k, v, attn_mask=mask, chunk_size=8)
+    got_full = wan._chunked_sdpa(q, k, v, attn_mask=mask, chunk_size=64)
+
+    torch.testing.assert_close(got_chunked, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_full, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_load_video_wan_runtime_mps_configures_fp16_tiled_vae_and_chunked_attention(tmp_path, monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("diffusers")
+
+    recorded: dict[str, object] = {}
+
+    class FakeVae:
+        def enable_tiling(self, **kwargs):
+            recorded["tiling"] = kwargs
+
+        def enable_slicing(self):
+            recorded["slicing"] = True
+
+    class FakeTransformer:
+        def set_attn_processor(self, processor):
+            recorded["attn_processor"] = processor
+
+    class FakePipe:
+        scheduler = SimpleNamespace(config={"flow_shift": 1.0})
+        transformer = FakeTransformer()
+
+        def to(self, device):
+            recorded["pipe_to"] = device
+            return self
+
+        def set_progress_bar_config(self, **_kwargs):
+            pass
+
+    def fake_vae_from_pretrained(*_args, **kwargs):
+        recorded["vae_dtype"] = kwargs["torch_dtype"]
+        return FakeVae()
+
+    def fake_pipe_from_pretrained(*_args, **kwargs):
+        recorded["pipe_dtype"] = kwargs["torch_dtype"]
+        return FakePipe()
+
+    cache_file = tmp_path / "cached_prompt.pt"
+    cache_file.write_bytes(b"placeholder")
+    monkeypatch.setattr(wan, "is_available", lambda: True)
+    monkeypatch.setattr(wan, "resolve_wan_device", lambda _d: "mps")
+    monkeypatch.setattr(wan, "_wan_prompt_cache_path", lambda: cache_file)
+    monkeypatch.setattr(wan, "_load_prompt_payload", lambda *_a, **_k: "CACHED_PROMPTS")
+    monkeypatch.setattr(
+        "diffusers.models.autoencoders.autoencoder_kl_wan.AutoencoderKLWan.from_pretrained",
+        fake_vae_from_pretrained,
+    )
+    monkeypatch.setattr(
+        "diffusers.pipelines.wan.pipeline_wan_video2video.WanVideoToVideoPipeline.from_pretrained",
+        fake_pipe_from_pretrained,
+    )
+    monkeypatch.setattr(
+        "diffusers.schedulers.scheduling_unipc_multistep.UniPCMultistepScheduler.from_config",
+        lambda cfg, **kw: SimpleNamespace(config={**cfg, **kw}),
+    )
+
+    runtime = wan.load_video_wan_runtime(device="mps", local_files_only=True)
+    assert runtime.resolved_device == "mps"
+    assert recorded["vae_dtype"] == torch.float16
+    assert recorded["pipe_dtype"] == torch.float16
+    assert recorded["tiling"] == {
+        "tile_sample_min_height": wan.WAN21_MPS_VAE_TILE_SIZE,
+        "tile_sample_min_width": wan.WAN21_MPS_VAE_TILE_SIZE,
+        "tile_sample_stride_height": wan.WAN21_MPS_VAE_TILE_STRIDE,
+        "tile_sample_stride_width": wan.WAN21_MPS_VAE_TILE_STRIDE,
+    }
+    assert recorded["slicing"] is True
+    assert isinstance(recorded["attn_processor"], wan._ChunkedMpsWanAttnProcessor)
+    assert recorded["attn_processor"].chunk_size == wan.WAN21_MPS_ATTN_CHUNK_SIZE
+
+
+def test_run_wan_window_anchors_low_freq_color_at_native_resolution() -> None:
+    pytest.importorskip("torch")
+
+    class BiasedPipe:
+        def __call__(self, **kwargs):
+            stacked = np.stack([np.asarray(img, dtype=np.float32) / 255.0 for img in kwargs["video"]], axis=0)
+            # Inject a strong warm RGB drift (reduce B, increase R) mimicking Wan 2.1 color shift
+            biased = stacked.copy()
+            biased[..., 0] = np.clip(biased[..., 0] + 0.12, 0.0, 1.0)  # R
+            biased[..., 2] = np.clip(biased[..., 2] - 0.12, 0.0, 1.0)  # B
+            return SimpleNamespace(frames=[biased])
+
+    runtime = wan.VideoWanRuntime(
+        model=wan.WAN21_MODEL_ID,
+        revision=wan.WAN21_MODEL_REVISION,
+        resolved_device="cpu",
+        pipe=BiasedPipe(),
+    )
+    rng = np.random.default_rng(19)
+    # Realistic bounded texture around mid-gray so Lab->sRGB stays inside gamut
+    frames_bgr = [rng.integers(95, 160, size=(64, 80, 3), dtype=np.uint8) for _ in range(5)]
+    out_bgr = wan._run_wan_window(frames_bgr, runtime, strength=0.20, seed=0, orig_h=64, orig_w=80)
+
+    src_mean = np.mean(np.stack(frames_bgr, axis=0).astype(np.float32), axis=(0, 1, 2))
+    out_mean = np.mean(out_bgr.astype(np.float32), axis=(0, 1, 2))
+    # Without anchoring, R and B drift by ~30.6 levels; anchoring pulls mean drift well under 5 levels.
+    assert np.max(np.abs(out_mean - src_mean)) < 5.0
 
 
 def test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest() -> None:
@@ -676,7 +839,7 @@ def test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest() -> No
 
     assert rows
     positive_controls: set[str] = set()
-    certified: set[tuple[str, str, str, float, int, float, float, int, int]] = set()
+    certified: set[tuple[str, str, str, float, int, float, float]] = set()
     multi_window_sources: set[str] = set()
     for row in rows:
         carrier = repo / row["source_path"]
@@ -685,7 +848,7 @@ def test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest() -> No
         if row["profile"] == "silent_h264_control" and row["output_verdict"] == "detected":
             positive_controls.add(row["source_sha256"])
         if (
-            row["profile"] == "wan21-synthid-experimental"
+            row["profile"] in {"wan21-synthid", "wan21-synthid-experimental"}
             and row["output_verdict"] == "not_detected"
             and row["strength"]
         ):
@@ -699,8 +862,6 @@ def test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest() -> No
                     int(row["steps"]),
                     float(row["flow_shift"]),
                     float(row["guidance_scale"]),
-                    chunk_frames,
-                    int(row["overlap_frames"]),
                 )
             )
             if int(row["source_frames"]) > chunk_frames:
@@ -716,8 +877,91 @@ def test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest() -> No
         wan.WAN21_INFERENCE_STEPS,
         wan.WAN21_FLOW_SHIFT,
         wan.WAN21_GUIDANCE_SCALE,
-        wan.WAN21_DEFAULT_CHUNK_FRAMES,
-        wan.WAN21_DEFAULT_OVERLAP_FRAMES,
     )
     assert shipped in matched_configs
     assert (*shipped[:2], round(wan.WAN21_SYNTHID_STRENGTH - 0.05, 2), *shipped[3:]) not in matched_configs
+
+
+@pytest.mark.parametrize("high_depth", [False, True])
+@pytest.mark.parametrize("upscale_and_restore_texture", [False, True])
+def test_torch_wan_postprocess_matches_cpu_reference(high_depth: bool, upscale_and_restore_texture: bool):
+    torch = pytest.importorskip("torch")
+    import cv2
+
+    from remove_ai_watermarks.video_seedance import _restore_texture
+    from remove_ai_watermarks.video_temporal import anchor_low_freq_color
+
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    orig_h, orig_w = 144, 256
+    peak = 65535.0 if high_depth else 255.0
+    dtype = np.uint16 if high_depth else np.uint8
+
+    yy, xx = np.mgrid[0:orig_h, 0:orig_w].astype(np.float32)
+    base = np.stack(
+        [
+            np.clip(0.15 + 0.6 * (xx / orig_w) + 0.08 * np.sin(xx / 6.0), 0.0, 1.0),
+            np.clip(0.12 + 0.55 * (yy / orig_h) + 0.09 * np.cos(yy / 8.0), 0.0, 1.0),
+            np.clip(0.25 + 0.4 * ((xx + yy) / (orig_w + orig_h)), 0.0, 1.0),
+        ],
+        axis=-1,
+    )
+    src_frames = [
+        np.clip(np.rint(np.clip(base + idx * 0.02, 0.0, 1.0) * peak), 0, peak).astype(dtype) for idx in range(3)
+    ]
+    # Simulate a slightly color-shifted diffusion output at guide or native geometry.
+    shifted = [
+        np.clip(np.rint(np.clip(base + 0.06 - idx * 0.01, 0.0, 1.0) * peak), 0, peak).astype(dtype) for idx in range(3)
+    ]
+    if upscale_and_restore_texture:
+        work_h, work_w = 72, 128
+        cropped = np.stack(
+            [cv2.resize(frame, (work_w, work_h), interpolation=cv2.INTER_AREA) for frame in shifted],
+            axis=0,
+        )
+        expected = np.stack(
+            [
+                _restore_texture(
+                    src,
+                    anchor_low_freq_color(src, cv2.resize(cand, (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)),
+                )
+                for src, cand in zip(src_frames, cropped, strict=True)
+            ],
+            axis=0,
+        )
+    else:
+        cropped = np.stack(shifted, axis=0)
+        expected = np.stack(
+            [anchor_low_freq_color(src, cand) for src, cand in zip(src_frames, cropped, strict=True)],
+            axis=0,
+        )
+
+    got = wan._postprocess_wan_window_torch(
+        src_frames,
+        cropped,
+        upscale_and_restore_texture=upscale_and_restore_texture,
+        device=device,
+    )
+    assert got.shape == expected.shape
+    assert got.dtype == dtype
+    mae_norm = float(np.mean(np.abs(got.astype(np.float32) - expected.astype(np.float32)))) / peak
+    assert mae_norm < 0.004
+
+
+@pytest.mark.parametrize("high_depth", [False, True])
+def test_torch_wan_downscale_matches_cv2_area(high_depth: bool):
+    torch = pytest.importorskip("torch")
+    import cv2
+
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    peak = 65535.0 if high_depth else 255.0
+    dtype = np.uint16 if high_depth else np.uint8
+    rng = np.random.default_rng(19)
+    frames = [rng.integers(0, int(peak) + 1, size=(144, 256, 3), dtype=dtype) for _ in range(3)]
+    expected = [cv2.resize(f, (128, 72), interpolation=cv2.INTER_AREA) for f in frames]
+    got = wan._downscale_wan_window_torch(frames, work_w=128, work_h=72, device=device)
+    assert len(got) == len(expected)
+    for g, e in zip(got, expected, strict=True):
+        assert g.shape == e.shape
+        assert g.dtype == dtype
+        mae_norm = float(np.mean(np.abs(g.astype(np.float32) - e.astype(np.float32)))) / peak
+        assert mae_norm < 0.003

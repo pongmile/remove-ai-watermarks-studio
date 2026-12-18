@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import itertools
 import logging
+import re
 import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -29,12 +30,14 @@ from typing import TYPE_CHECKING, Any, cast
 from remove_ai_watermarks._internal.c2pa import (
     c2pa_credential_level,
     c2pa_info_from_manifest_store,
+    c2pa_info_from_raw_app11_profile,
     c2pa_info_has_invismark,
     c2pa_info_has_removal_hint,
     c2pa_vendor_platform,
     cbor_text_after,
     claim_generator_platform,
     extract_c2pa_info,
+    raw_app11_jumbf_bytes,
     soft_binding_labels,
     soft_binding_registry_entries_in,
     synthid_evidence_vendors_in,
@@ -276,6 +279,13 @@ def _external_metadata(value: Any) -> tuple[list[tuple[str, Any]], bytes]:
                         continue
                     except (ValueError, TypeError):
                         pass
+                if (
+                    isinstance(nested, str)
+                    and key_text.lower().removeprefix("info:").strip() == "raw profile type app11"
+                    and (jumbf := raw_app11_jumbf_bytes(nested))
+                ):
+                    parts.append(jumbf)
+                    continue
                 visit(nested)
         elif isinstance(item, (list, tuple)):
             sequence = cast("list[Any] | tuple[Any, ...]", item)
@@ -409,6 +419,21 @@ def evidence_from_metadata_record(
     ai_metadata: dict[str, str] = {}
     pil_info = record.get("pil")
     pil_pairs = cast("dict[str, Any]", pil_info).items() if isinstance(pil_info, dict) else ()
+    if not c2pa_info:
+        for key, value in (*pil_pairs, *pairs):
+            if key == "text" and isinstance(value, str) and "\x00" in value:
+                key, value = value.split("\x00", 1)
+            if (
+                key.lower().removeprefix("info:").strip() == "raw profile type app11"
+                and isinstance(value, (bytes, str))
+                and (
+                    parsed_raw := c2pa_info_from_raw_app11_profile(
+                        value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+                    )
+                )
+            ):
+                c2pa_info = parsed_raw
+                break
     for key, value in pil_pairs:
         normalized_key = key.lower().removeprefix("info:")
         if normalized_key not in AI_METADATA_KEYS or isinstance(value, (dict, list, tuple)):
@@ -429,6 +454,7 @@ def evidence_from_metadata_record(
         "c2pa_manifest",
         "claim_generator",
         "ai_tool",
+        "ai_model",
         "c2pa_spec",
         "issuer",
         "source_type",
@@ -887,14 +913,15 @@ _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("vivo", "vivo"),
     ("xiaomi", "Xiaomi"),
     ("agnes", "Agnes AI"),
-    ("sync labs", "Sync Labs"),
+    ("sync labs", "sync. labs"),
+    ("sync. labs", "sync. labs"),
     ("pippit", "ByteDance"),
-    ("pixelbin", "PixelBin.io"),
+    ("pixelbin", "Pixelbin"),
     ("canva", "Canva"),
     ("elevenlabs", "ElevenLabs"),
     ("eleven labs", "ElevenLabs"),
     ("black forest", "Black Forest Labs"),
-    ("fal-ai", "fal.ai"),
+    ("fal-ai", "fal"),
     ("bria", "Bria"),
     ("apple photos clean up", "Apple"),
     ("apple photos generative edit", "Apple"),
@@ -904,7 +931,20 @@ _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("topaz", "Topaz Labs"),
     ("photodirector", "CyberLink"),
     ("cyberlink", "CyberLink"),
+    ("pruna", "Pruna AI"),
+    ("autoenhance", "Autoenhance.ai"),
+    ("pixelcut", "Pixelcut"),
+    ("huawei", "Huawei"),
+    ("oneplus", "OnePlus"),
+    ("honor", "Honor"),
+    ("runway", "Runway"),
+    ("suno", "Suno"),
+    ("udio", "Udio"),
 )
+# Short names that occur inside ordinary words ("studio", "Tsunoda") need word bounds.
+# Editors and model hosts (CapCut, Jianying, Higgsfield, MindVideo) stay out of the
+# list: they carry other vendors' output, so naming them as the origin would invent a clash.
+_WHOLE_WORD_VENDOR_TOKENS = frozenset({"suno", "udio"})
 
 
 # photoshop:Credit values Apple writes next to the IPTC digitalSourceType; first
@@ -932,7 +972,7 @@ def _vendor_of(text: str | None) -> str | None:
         return None
     low = text.lower()
     for token, vendor in _AI_VENDOR_TOKENS:
-        if token in low:
+        if token in low and (token not in _WHOLE_WORD_VENDOR_TOKENS or re.search(rf"\b{token}\b", low)):
             return vendor
     return None
 
@@ -1341,7 +1381,8 @@ def _identify_from_evidence(
     generator_platform = claim_generator_platform(generator)
     ai_tool_platform = claim_generator_platform(ai_tool) if ai_tool else None
     generator_vendor_platform = c2pa_vendor_platform(generator) if generator else None
-    issuer_platform = _attribute_platform(issuers, is_ai=c2pa_is_ai)
+    ai_issuer = info.get("ai_issuer")
+    issuer_platform = _attribute_platform([ai_issuer] if ai_issuer else issuers, is_ai=c2pa_is_ai)
     # Platform: a distinctive device/camera token in the manifest wins (it is the
     # signer/producer), then an exact product generator, then an editing-app or
     # AI-device signer (Samsung Galaxy, ASUS Gallery), with the issuer byte-scan
@@ -1594,8 +1635,11 @@ def _identify_from_evidence(
     if generator_tag := evidence.exif_generator:
         signals.append(Signal("exif_generator", f"Embedded generator tag: {generator_tag}", "high"))
         watermarks.append(f"Embedded generator tag: {generator_tag}")
+        apple_specific = _apple_credit_platform(generator_tag)
         if platform is None:
-            platform = _apple_credit_platform(generator_tag) or f"{generator_tag} (embedded generator tag)"
+            platform = apple_specific or f"{generator_tag} (embedded generator tag)"
+        elif platform == "Apple Intelligence" and apple_specific is not None:
+            platform = apple_specific
         if v := _vendor_of(generator_tag):
             ai_vendor_claims["exif_generator"] = v
 

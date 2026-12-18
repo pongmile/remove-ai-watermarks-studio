@@ -32,6 +32,15 @@ class TestCatalog:
             "microsoft",
             "generic_ai_label",
             "openart",
+            "genspark",
+            "mindvideo",
+            "higgsfield",
+            "capcut",
+            "jianying",
+            "meta_ai",
+            "dreamina",
+            "tiktok_ai",
+            "vivo_ai",
             "jimeng_pill",
         ]
 
@@ -55,6 +64,11 @@ class TestCatalog:
         assert by_key["liblib_pill"].location == "top-left"
         assert by_key["jimeng_pill"].location == "top-left"
         assert by_key["openart"].location == "frame-center"
+        assert by_key["genspark"].location == "frame-center"
+        assert by_key["mindvideo"].location == "top-right"
+        assert by_key["higgsfield"].location == "bottom-right"
+        assert by_key["capcut"].location == "top-left"
+        assert by_key["jianying"].location == "bottom-right"
 
     def test_get_mark_unknown_raises(self):
         with pytest.raises(KeyError):
@@ -129,6 +143,15 @@ class TestScan:
             "microsoft",
             "generic_ai_label",
             "openart",
+            "genspark",
+            "mindvideo",
+            "higgsfield",
+            "capcut",
+            "jianying",
+            "meta_ai",
+            "dreamina",
+            "tiktok_ai",
+            "vivo_ai",
             "jimeng_pill",
         }
 
@@ -316,8 +339,7 @@ class TestPostRemovalValidation:
 
 
 class TestProvenanceGate:
-    """The Gemini trust gate relaxes from GEMINI_SPARKLE_TRUST_CONF to
-    _GEMINI_PROVENANCE_MIN_CONF when provenance confirms Google; tested
+    """Google metadata does not relax the Gemini sparkle gate; tested
     deterministically by stubbing the engine's raw detection confidence."""
 
     def _stub(self, monkeypatch: pytest.MonkeyPatch, conf: float) -> None:
@@ -325,41 +347,25 @@ class TestProvenanceGate:
 
         # `detected` mirrors the engine's own internal floor (0.35), which is
         # independent of the registry gate under test here.
-        def fake_detect(image, force_size=None, *, trust_provenance=False):
+        def fake_detect(image, force_size=None):
             return DetectionResult(detected=conf >= 0.35, confidence=conf, region=(10, 10, 48, 48))
 
         monkeypatch.setattr(reg._engine("gemini"), "detect_watermark", fake_detect)
 
-    def test_midband_conf_needs_provenance(self, monkeypatch: pytest.MonkeyPatch):
-        # Comfortably inside the relaxed band: demoted without provenance, trusted with it.
-        conf = (reg._GEMINI_PROVENANCE_MIN_CONF + reg.GEMINI_SPARKLE_TRUST_CONF) / 2
-        self._stub(monkeypatch, conf)
-        img = np.zeros((256, 256, 3), np.uint8)
-        assert reg.get_mark("gemini").detect(img).detected is False
-        assert reg.get_mark("gemini").detect(img, provenance=True).detected is True
+    def test_midband_conf_rejected_even_with_provenance(self, monkeypatch: pytest.MonkeyPatch):
+        """The retired provenance arm accepted [0.42, 0.5) on Google metadata.
 
-    def test_below_provenance_gate_rejected_even_with_provenance(self, monkeypatch: pytest.MonkeyPatch):
-        """Provenance relaxes the gate, it does not remove it.
-
-        Guards the 2026-07-18 raise of _GEMINI_PROVENANCE_MIN_CONF (0.35 -> 0.42).
-        The engine still reports `detected` down at its own 0.35 floor, so without
-        the registry gate this confidence would be accepted and inpainted. Measured
-        precision just below the gate was 13% (n=30, 95% CI 5-30%) on real
-        Google-metadata uploads -- i.e. ~7 of 8 accepts there destroy pixels on an
-        image that never carried a sparkle, and report a removal that did not happen.
+        Imagen, API and NotebookLM exports carry that metadata with no sparkle, so the
+        arm filled plain pixels far more often than it found a mark (~33% precision on
+        954 uploads, 1 in 11 on the 2026-12-08 replay). 0.46 sits inside that band.
         """
-        # 0.38 is inside the measured 13%-precision band and above the engine's own
-        # 0.35 floor, so the engine reports `detected` and only the registry gate can
-        # reject it. Hardcoded on purpose: if the gate is ever lowered back under this
-        # value, this test must fail on the behavior below, not on its own arithmetic.
-        self._stub(monkeypatch, 0.38)
+        self._stub(monkeypatch, 0.46)
         img = np.zeros((256, 256, 3), np.uint8)
         assert reg.get_mark("gemini").detect(img).detected is False
         assert reg.get_mark("gemini").detect(img, provenance=True).detected is False
-
-    def test_provenance_gate_stays_below_the_strict_gate(self):
-        """The relaxed gate must actually relax, and must not collapse onto the floor."""
-        assert 0.35 < reg._GEMINI_PROVENANCE_MIN_CONF < reg.GEMINI_SPARKLE_TRUST_CONF
+        strict, relaxed = reg.get_mark("gemini").detect_both(img)
+        assert strict.detected is False
+        assert relaxed.detected is False
 
     def test_high_conf_detected_either_way(self, monkeypatch: pytest.MonkeyPatch):
         self._stub(monkeypatch, 0.72)
@@ -595,6 +601,20 @@ class TestArbiter:
         fired = {d.candidate.key for d in reg.decide(cands, reg.Context("auto", frozenset()))}
         assert fired == {"jimeng", "jimeng_pill"}
 
+    def test_jianying_wordmark_corroborates_pill_while_capcut_suppresses_it(self):
+        """Jianying co-stamps the top-left AI生成 pill; international CapCut does not."""
+        jianying_cands = [
+            self._c("jianying", strict=True, relaxed=True),
+            self._c("jimeng_pill", strict=False, relaxed=True, flat=False),
+        ]
+        assert self._keys(jianying_cands, reg.Context("auto", frozenset())) == {"jianying", "jimeng_pill"}
+
+        capcut_cands = [
+            self._c("capcut", strict=True, relaxed=True),
+            self._c("jimeng_pill", strict=True, relaxed=True, flat=True),
+        ]
+        assert self._keys(capcut_cands, reg.Context("auto", frozenset({"jimeng"}))) == {"capcut"}
+
 
 class TestSinglePassPerception:
     """``detect_both`` must equal two ``detect`` calls, for strictly less work.
@@ -661,7 +681,8 @@ class TestSinglePassPerception:
         for m in reg.known_marks():
             m.detect(image, provenance=False)
             m.detect(image, provenance=True)
-        assert single * 2 <= calls[0] + 2, f"perception did {single} sweeps vs {calls[0]} for two passes"
+        # provenance=False skips provenance-only sub-scans such as PillEngine._label (3 ladder rungs).
+        assert single * 2 <= calls[0] + 5, f"perception did {single} sweeps vs {calls[0]} for two passes"
 
 
 class TestMarkKnowledgeIsOnTheRow:
@@ -710,11 +731,33 @@ class TestMarkKnowledgeIsOnTheRow:
         assert reg.tc260_producer_mark("unknown") is None
 
     def test_platform_token_marks_are_the_c2pa_attributed_ones(self):
-        # Gemini (Google C2PA) and Microsoft (issuer "Microsoft") are the marks whose
-        # vendor a C2PA platform string can confirm; every other mark reaches its
-        # provenance through TC260 codes or product signals instead.
+        # Gemini (Google C2PA), Kling (Kuaishou C2PA), Microsoft (issuer "Microsoft") and
+        # Dola (ByteDance Dola C2PA) are the marks whose vendor a C2PA platform string can
+        # confirm, plus vivo, whose platform also comes from its C2PA vendor row; every
+        # other mark reaches its provenance through TC260 codes or product
+        # signals instead.
         by_token = {m.key for m in reg.known_marks() if m.provenance_platform_tokens}
-        assert by_token == {"gemini", "microsoft"}
+        assert by_token == {
+            "gemini",
+            "kling",
+            "microsoft",
+            "dola",
+            "dreamina",
+            "tiktok_ai",
+            "vivo_ai",
+        }
+
+    def test_dola_c2pa_relaxes_only_the_dola_gate(self):
+        # Two Dola exports with Dola C2PA carry the wordmark at NCC 0.494 on a bright
+        # background, under the 0.50 strict gate; 3,000 corpus controls peak at 0.431.
+        from types import SimpleNamespace
+
+        from remove_ai_watermarks.api import _provenance_from_report
+
+        report = SimpleNamespace(signals=[], platform="ByteDance Dola")
+        assert _provenance_from_report(report, Path("dola.png")) == frozenset({"dola"})
+        config = reg._engine("dola").config
+        assert 0.47 < config.detect_ncc_threshold * config.provenance_ncc_factor < 0.49
 
 
 class TestPillSuppressors:
@@ -723,10 +766,12 @@ class TestPillSuppressors:
     def test_other_bytedance_product_suppresses_the_pill(self):
         pill = reg.get_mark("jimeng_pill")
         expected = {
-            m.key for m in reg.known_marks() if m.manufacturer == pill.manufacturer and m.product != pill.product
+            m.key
+            for m in reg.known_marks()
+            if m.manufacturer == pill.manufacturer and m.product not in reg._PILL_COMPANION_PRODUCTS
         }
         assert reg._pill_suppressors() == expected
-        assert expected == {"dola", "doubao"}
+        assert expected == {"capcut", "dola", "doubao", "dreamina", "tiktok_ai"}
 
     def test_other_manufacturers_do_not_suppress_the_pill(self):
         assert reg._keep_pill({"qwen"}, provenance=frozenset({"jimeng"}), footprint_flat=1.0)
@@ -760,23 +805,21 @@ class TestPillSuppressors:
 
 class TestProvenanceMaskThreading:
     """Regression for the provenance-relaxed Gemini no-op (#1) and the false 'removed'
-    label (#2). Before the fix, footprint_mask re-detected WITHOUT trust_provenance, the
-    FP gate demoted the sparkle to detected=False, the mask came back None, yet
-    remove_auto_marks still reported the mark as removed."""
+    label (#2). Before the fix, footprint_mask re-detected at a different trust level than
+    the decision, the FP gate demoted the sparkle to detected=False, the mask came back
+    None, yet remove_auto_marks still reported the mark as removed. The engine now has
+    one trust level, so only the mask and label halves remain to guard."""
 
-    def test_relaxed_sparkle_yields_mask(self, monkeypatch: pytest.MonkeyPatch):
-        # A sparkle a strict re-detect would demote (detected False) but a
-        # provenance-relaxed detect accepts must still produce a removal mask.
+    def test_demoted_sparkle_yields_no_mask_with_provenance(self, monkeypatch: pytest.MonkeyPatch):
+        # A sparkle the false-positive gate demotes stays unmasked on Google metadata too.
         from remove_ai_watermarks.gemini_engine import DetectionResult
 
-        def fake(image, force_size=None, *, trust_provenance=False):
-            return DetectionResult(
-                detected=trust_provenance, confidence=0.42 if trust_provenance else 0.30, region=(400, 400, 60)
-            )
+        def fake(image, force_size=None):
+            return DetectionResult(detected=False, confidence=0.30, region=(400, 400, 60))
 
         monkeypatch.setattr(reg._engine("gemini"), "detect_watermark", fake)
         img = np.full((512, 512, 3), 90, np.uint8)
-        assert reg.get_mark("gemini").localize(img, provenance=True).mask is not None
+        assert reg.get_mark("gemini").localize(img, provenance=True).mask is None
         assert reg.get_mark("gemini").localize(img, provenance=False).mask is None
 
     def test_no_label_when_mask_none(self, monkeypatch: pytest.MonkeyPatch):
@@ -787,8 +830,63 @@ class TestProvenanceMaskThreading:
         monkeypatch.setattr(
             eng,
             "detect_watermark",
-            lambda image, force_size=None, *, trust_provenance=False: DetectionResult(True, 0.9, (10, 10, 40)),
+            lambda image, force_size=None: DetectionResult(True, 0.9, (10, 10, 40)),
         )
         monkeypatch.setattr(eng, "footprint_mask", lambda image, *, force=False, region=None, dilate=None: None)
         _, removed = reg.remove_auto_marks(np.zeros((256, 256, 3), np.uint8), sensitivity="strict", backend="cv2")
         assert "Google Gemini visible watermark (sparkle)" not in removed
+
+
+class TestFrameMarkEngines:
+    """Still-image gates over the video per-frame detectors."""
+
+    @staticmethod
+    def _fixed(confidence: float):
+        from remove_ai_watermarks.video_visible import FrameLocalization
+
+        return lambda image: FrameLocalization(0, confidence, (10, 20, 30, 12))
+
+    def test_tiktok_pill_needs_provenance_below_the_strict_gate(self):
+        from remove_ai_watermarks._frame_mark_engine import FrameMarkEngine
+        from remove_ai_watermarks.tiktok_ai_engine import PROVENANCE_GATE, STRICT_GATE
+
+        eng = FrameMarkEngine(self._fixed(0.62), strict=STRICT_GATE, relaxed=PROVENANCE_GATE, pad_frac=0.05)
+        strict, relaxed = eng.detect_both(np.zeros((64, 64, 3), np.uint8))
+        assert not strict.detected
+        assert relaxed.detected
+        assert relaxed.region == (10, 20, 30, 12)
+
+    def test_mask_fills_the_padded_detector_region(self):
+        from remove_ai_watermarks._frame_mark_engine import FrameMarkEngine
+
+        eng = FrameMarkEngine(self._fixed(0.9), strict=0.5, relaxed=0.4, pad_frac=0.5)
+        mask = eng.footprint_mask(np.zeros((64, 64, 3), np.uint8), dilate=0)
+        assert mask is not None
+        ys, xs = np.nonzero(mask)
+        assert (xs.min(), ys.min(), xs.max(), ys.max()) == (4, 14, 45, 37)
+
+    def test_dreamina_sizes_the_badge_search_by_image_width(self, monkeypatch):
+        from remove_ai_watermarks import dreamina_engine, video_visible
+
+        calls = []
+
+        def fake(image, *, short):
+            calls.append((image.shape[:2], short))
+            return self._fixed(0)(image)
+
+        monkeypatch.setattr(video_visible, "detect_dreamina_frame", fake)
+        dreamina_engine._detect_badge(np.zeros((900, 1600, 3), np.uint8))
+        dreamina_engine._detect_badge(np.zeros((1600, 900, 3), np.uint8))
+        assert calls == [((160, 192), 1600), ((90, 108), 900)]
+
+    def test_dreamina_wordmark_box_reaches_over_the_logo(self, monkeypatch):
+        from remove_ai_watermarks import dreamina_engine
+
+        monkeypatch.setattr(dreamina_engine, "find_wordmark", lambda image: (0.5, (600, 500, 200, 40)))
+        eng = dreamina_engine.DreaminaEngine()
+        det = eng._verdict(eng._scan(np.zeros((8, 8, 3), np.uint8)), provenance=False)
+        det = type(det)(detected=True, confidence=0.6, region=(10, 10, 40, 30))
+        boxes = eng._boxes(np.zeros((600, 900, 3), np.uint8), det)
+        # The wordmark's own box, and the logo's box left of it that alone rises.
+        assert boxes[1] == (600 - 10, 500 - 10, 200 + 20, 40 + 20)
+        assert boxes[2] == (600 - 10 - 96, 500 - 10 - 20, 96 + 10, 40 + 20 + 20)

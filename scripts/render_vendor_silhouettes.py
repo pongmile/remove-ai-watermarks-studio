@@ -37,11 +37,15 @@ MARKS = {
     # evidence). Bare glyph, no prefix, unlike every other row below.
     "generic_ai_label_alpha.png": "AI生成",
     "qwen_alpha.png": "千问AI生成",
+    # Qwen app's longer label, seen dark-on-light at 0.40 of the short side.
+    "qwen_platform_alpha.png": "千问AI平台生成",
     "xinghui_alpha.png": "星绘AI生成",
     # Yuanbao's stamp is a TWO-LINE block (元宝 over AI生成), left-aligned, tightly
     # stacked and ITALIC-SLANTED. A rare one-line variant exists, but the stacked block
     # is dominant.
     "yuanbao_alpha.png": "元宝\nAI生成",
+    # Yuanbao's rare one-line variant: a bold, slightly slanted "AI生成" alone.
+    "yuanbao_line_alpha.png": "AI生成",
     # Older Kling (可灵) exports stamp a thin light-gray one-line "可灵AI 3.0"
     # bottom-right, and 4.0 exports update the trailing major version. The leading
     # spiral logo is NOT rendered (logos vary; the text run discriminates).
@@ -68,18 +72,14 @@ MARKS = {
     # Measured Microsoft top-right white AI-badge variant. Sentinel: drawn by
     # draw_msbadge(), not font-rendered.
     "microsoft_alpha.png": "Made with AI",
-    # Samsung Galaxy AI label, English locale (the registered samsung_alpha.png is
-    # the Italian "Contenuti generati dall'AI" silhouette; EN is the literal
-    # translation with the same leading sparkle). Sentinel: draw_samsung_en().
-    "samsung_en_alpha.png": "AI-generated content",
     # Gemini text-form label (the registered gemini mark is the sparkle icon).
     "gemini_text_alpha.png": "Generated with Gemini",
-    # Candidate wordmarks measured on a local evaluation corpus (unregistered).
+    # Candidate and registered wordmarks measured on a local evaluation corpus.
     "notebooklm_alpha.png": "NotebookLM",
     "dola_alpha.png": "Dola AI",
-    "mindvideo_alpha.png": "MindVideo.AI",
+    "mindvideo_alpha.png": "MindVideo AI",
     "higgsfield_alpha.png": "HIGGSFIELD AI",
-    "capcut_alpha.png": "CapCut AI",
+    "capcut_alpha.png": "CapCut Ai",
     "zsky_alpha.png": "MADE WITH zsky.ai",
     "chromastudio_alpha.png": "ChromaStudio.ai",
     "digenai_alpha.png": "DIGENAI",
@@ -87,9 +87,21 @@ MARKS = {
     # Alibaba Wan (通义万相) bottom-right logo plus "Wan" wordmark. Sentinel:
     # drawn by draw_wan(), not font-rendered alone.
     "wan_alpha.png": "Wan logo + Wan",
+    # Genspark frame-center sparkle badge plus "Genspark" wordmark. Sentinel:
+    # drawn by draw_genspark(), not font-rendered alone.
+    "genspark_alpha.png": "Genspark badge + Genspark",
     # Jianying / 剪映, the China product in the CapCut family, stamps 剪映AI
     # bottom-right (the international CapCut pill sits top-left).
     "jianying_alpha.png": "剪映AI",
+    # Meta AI bottom-right ring of eight dots plus "Meta AI". Sentinel: drawn by
+    # draw_meta_ai(), not font-rendered alone.
+    "meta_ai_alpha.png": "Meta AI logo + Meta AI",
+    # vivo top-right sparkle + "AI" badge. Sentinel: drawn by draw_vivo_ai().
+    "vivo_ai_alpha.png": "vivo sparkle + AI",
+    # OPPO / OnePlus bottom-right boxed "AI" badge. Sentinel: drawn by draw_oppo_ai().
+    "oppo_ai_alpha.png": "OPPO boxed AI",
+    # Samsung Galaxy AI's Japanese bottom-left label, without its sparkle icon.
+    "samsung_ja_alpha.png": "AIで生成されたコンテンツ",
 }
 _REGISTERED = {f"{key}_alpha.png" for key in mark_keys()} & MARKS.keys()
 
@@ -105,17 +117,34 @@ MARK_OPTS: dict[str, dict[str, Any]] = {
         "font": "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "font_index": 2,
     },
+    "yuanbao_line_alpha.png": {
+        "shear": -0.10,
+        "font": "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "font_index": 2,
+    },
     # Qingyan uses a heavier weight than STHeiti Medium.
     "qingyan_alpha.png": {"font": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_index": 2},
     # LibLibAI uses an Arial-class grotesque.
     "liblib_alpha.png": {"font": "/System/Library/Fonts/Supplemental/Arial.ttf"},
     "kling_latin_alpha.png": {"font": "/System/Library/Fonts/HelveticaNeue.ttc", "font_index": 1},
     "kling_latin_4_alpha.png": {"font": "/System/Library/Fonts/HelveticaNeue.ttc", "font_index": 1},
+    "qwen_platform_alpha.png": {"font": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_index": 2},
+    # Hiragino Kaku Gothic W4 matched the Japanese Samsung label best of W2-W6.
+    "samsung_ja_alpha.png": {"font": "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc"},
 }
 
-# Variant silhouettes of the registered ``kling`` row cannot be derived from
-# ``mark_keys()`` above because they share the single ``kling`` registry key.
-_REGISTERED.update({"kling_4_alpha.png", "kling_latin_alpha.png", "kling_latin_4_alpha.png"})
+# Variant silhouettes of registered rows (Kling, Samsung, Qwen, Yuanbao) cannot be
+# derived from ``mark_keys()`` above because they share their row's registry key.
+_REGISTERED.update(
+    {
+        "kling_4_alpha.png",
+        "kling_latin_alpha.png",
+        "kling_latin_4_alpha.png",
+        "samsung_ja_alpha.png",
+        "qwen_platform_alpha.png",
+        "yuanbao_line_alpha.png",
+    }
+)
 
 
 def _fit_font(
@@ -185,9 +214,7 @@ def render(text: str, width: int = 335, opts: dict[str, Any] | None = None) -> n
                 np.float32([[1, shear_k, offset], [0, 1, 0]]),
                 (ww + extra, hh),
             )
-            ys, xs = np.where(sil > 0)
-            if xs.size:
-                sil = sil[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+            sil = trim_glyphs(sil)
     return sil
 
 
@@ -286,26 +313,130 @@ def draw_msbadge(width: int = 335) -> np.ndarray:
     return np.array(im)
 
 
-def draw_samsung_en(width: int = 335) -> np.ndarray:
-    """Samsung Galaxy AI English label: "AI-generated content" with the leading
-    4-point sparkle, light-gray glyphs (same class as the registered Italian asset)."""
-    text = "AI-generated content"
-    font_path = "/System/Library/Fonts/Supplemental/Arial.ttf"
-    probe = Image.new("L", (10, 10))
-    d0 = ImageDraw.Draw(probe)
-    font = _fit_font(font_path, lambda f: d0.textbbox((0, 0), text, font=f)[2] >= width * 0.80)
-    bb = d0.textbbox((0, 0), text, font=font)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    r = th * 0.55
-    gap = th * 0.45
-    im = Image.new("L", (int(tw + gap + 2 * r + 8), th + 8), 0)
-    d = ImageDraw.Draw(im)
-    # sparkle as bright glyph (this silhouette is light-glyph class, not a pill)
-    d.polygon(_star_pts(4 + r, 4 + th / 2, r, 0.22), fill=255)
-    d.text((4 + 2 * r + gap - bb[0], 4 - bb[1]), text, font=font, fill=255)
-    arr = np.array(im)
+def trim_glyphs(arr: np.ndarray) -> np.ndarray:
     ys, xs = np.where(arr > 0)
-    return arr[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+    return arr[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1] if xs.size else arr
+
+
+def draw_mindvideo(width: int = 360) -> np.ndarray:
+    """MindVideo AI top-right horizontal-bars play emblem plus 'MindVideo AI'."""
+    k = width / 338.0
+    h = round(58 * k)
+    im = Image.new("L", (width + 8, h + 8), 0)
+    d = ImageDraw.Draw(im)
+    ox, oy = 4, 4
+    bar_h = max(2, round(3.2 * k))
+    rows_spec = (
+        (0.06, 0.08, 0.22),
+        (0.06, 0.34, 0.48),
+        (0.18, 0.00, 0.62),
+        (0.30, 0.00, 0.78),
+        (0.42, 0.00, 0.94),
+        (0.54, 0.00, 1.00),
+        (0.66, 0.00, 0.88),
+        (0.78, 0.00, 0.72),
+        (0.90, 0.08, 0.24),
+        (0.90, 0.36, 0.52),
+    )
+    iw, ih = 58.0 * k, 54.0 * k
+    for ry, x0f, x1f in rows_spec:
+        y_mid = oy + ry * ih
+        d.rounded_rectangle(
+            [ox + x0f * iw, y_mid - bar_h / 2, ox + x1f * iw, y_mid + bar_h / 2],
+            radius=bar_h / 2,
+            fill=255,
+        )
+    d.polygon(
+        [(ox + 0.30 * iw, oy + 0.18 * ih), (ox + 0.72 * iw, oy + 0.50 * ih), (ox + 0.30 * iw, oy + 0.82 * ih)],
+        fill=255,
+    )
+    font = _fit_font(
+        "/System/Library/Fonts/Avenir Next.ttc",
+        lambda f: (b := d.textbbox((0, 0), "MindVideo AI", font=f))[2] - b[0] >= round(258 * k),
+        index=2,
+    )
+    bb = d.textbbox((0, 0), "MindVideo AI", font=font)
+    th = bb[3] - bb[1]
+    d.text((ox + round(80 * k) - bb[0], oy + round((ih - th) / 2) - bb[1]), "MindVideo AI", font=font, fill=255)
+    return trim_glyphs(np.array(im))
+
+
+def draw_higgsfield(width: int = 420) -> np.ndarray:
+    """Higgsfield AI bold italic wordmark plus slanted rounded badge with 'AI' cutout."""
+    import cv2
+
+    k = width / 601.0
+    h = round(87 * k)
+    up_w = round(588 * k)
+    im = Image.new("L", (up_w + 16, h + 8), 0)
+    d = ImageDraw.Draw(im)
+    ox, oy = 4, 4
+    font_w = _fit_font(
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        lambda f: (b := d.textbbox((0, 0), "HIGGSFIELD", font=f))[2] - b[0] >= round(452 * k),
+        index=1,
+    )
+    bb = d.textbbox((0, 0), "HIGGSFIELD", font=font_w)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    d.text((ox - bb[0], oy + round((h - th) / 2) - bb[1]), "HIGGSFIELD", font=font_w, fill=255)
+    bx0 = ox + tw + round(25 * k)
+    bw = round(102 * k)
+    d.rounded_rectangle([bx0, oy, bx0 + bw, oy + h], radius=round(18 * k), fill=255)
+    font_ai = _fit_font(
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        lambda f: (b := d.textbbox((0, 0), "AI", font=f))[3] - b[1] >= round(45 * k),
+        index=1,
+    )
+    abb = d.textbbox((0, 0), "AI", font=font_ai)
+    aw, ah = abb[2] - abb[0], abb[3] - abb[1]
+    d.text((bx0 + round((bw - aw) / 2) - abb[0], oy + round((h - ah) / 2) - abb[1]), "AI", font=font_ai, fill=0)
+    arr = np.array(im)
+    shear = -0.17
+    extra = round(abs(shear) * arr.shape[0])
+    sheared = cv2.warpAffine(
+        arr,
+        np.float32([[1, shear, extra], [0, 1, 0]]),
+        (arr.shape[1] + extra, arr.shape[0]),
+    )
+    return trim_glyphs(sheared)
+
+
+def draw_capcut(width: int = 335) -> np.ndarray:
+    """CapCut AI top-left wordmark with four-point sparkle dot above the 'i'."""
+    k = width / 213.0
+    h = round(58 * k)
+    im = Image.new("L", (width + 16, h + 16), 0)
+    d = ImageDraw.Draw(im)
+    ox, oy = 6, 12
+    font = _fit_font(
+        "/System/Library/Fonts/Avenir Next.ttc",
+        lambda f: (b := d.textbbox((0, 0), "CapCut A", font=f))[2] - b[0] >= round(196 * k),
+        index=2,
+    )
+    bb_main = d.textbbox((0, 0), "CapCut A", font=font)
+    bb_cap = d.textbbox((0, 0), "A", font=font)
+    mw = bb_main[2] - bb_main[0]
+    cap_h = bb_cap[3] - bb_cap[1]
+    d.text((ox - bb_main[0], oy - bb_cap[1]), "CapCut A", font=font, fill=255)
+    stem_w = max(3, round(7.5 * k))
+    stem_x = ox + mw + round(5 * k)
+    stem_top = oy + round(cap_h * 0.28)
+    stem_bot = oy + cap_h
+    d.rectangle([stem_x, stem_top, stem_x + stem_w, stem_bot], fill=255)
+    star_r = 8.5 * k
+    d.polygon(_star_pts(stem_x + stem_w / 2.0, oy + cap_h * 0.04, star_r, 0.24), fill=255)
+    return trim_glyphs(np.array(im))
+
+
+def draw_jianying(width: int = 335) -> np.ndarray:
+    """Jianying '剪映AI' heavy sans wordmark."""
+    return trim_glyphs(
+        render(
+            "剪映AI",
+            width=width,
+            opts={"font": "/System/Library/Fonts/Hiragino Sans GB.ttc", "font_index": 2, "dilate": 2},
+        )
+    )
 
 
 def draw_wan(width: int = 335) -> np.ndarray:
@@ -357,16 +488,132 @@ def draw_wan(width: int = 335) -> np.ndarray:
     )
     bb = probe.textbbox((0, 0), text, font=font)
     d.text((round((102 + 19) * k) - bb[0], round(h / 2 - (bb[3] - bb[1]) / 2) - bb[1]), text, font=font, fill=255)
-    arr = np.array(im)
-    ys, xs = np.where(arr > 0)
-    return arr[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+    return trim_glyphs(np.array(im))
+
+
+def draw_genspark(width: int = 360) -> np.ndarray:
+    """Genspark rounded-square sparkle badge plus "Genspark" wordmark, frame-center.
+
+    Geometry measured on a confirmed 960 x 1280 portrait export (2026-11-16):
+    106 x 106 px rounded-square badge (three four-point sparkle cutouts above a
+    rounded horizontal bar), a 36 px gap, and "Genspark" 324 px wide with a 55 px
+    cap height; 466 x 106 px overall. Drawn synthetically with PIL shapes and
+    Avenir Next Demi Bold so the asset contains zero source-image pixels.
+    """
+    k = width / 466.0
+    logo = round(106 * k)
+    h = logo + round(10 * k)
+    im = Image.new("L", (width, h), 0)
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([0, 0, logo - 1, logo - 1], radius=round(logo * 0.22), fill=255)
+    d.polygon(_star_pts(logo * 0.361, logo * 0.415, logo * 0.235, 0.20), fill=0)
+    d.polygon(_star_pts(logo * 0.693, logo * 0.273, logo * 0.148, 0.20), fill=0)
+    d.polygon(_star_pts(logo * 0.692, logo * 0.600, logo * 0.092, 0.22), fill=0)
+    d.rounded_rectangle(
+        [round(logo * 0.142), round(logo * 0.764), round(logo * 0.868), round(logo * 0.868)],
+        radius=max(2, round(logo * 0.052)),
+        fill=0,
+    )
+    font = _fit_font(
+        "/System/Library/Fonts/Avenir Next.ttc",
+        lambda f: (b := d.textbbox((0, 0), "G", font=f))[3] - b[1] >= round(55 * k),
+        index=2,
+    )
+    gb = d.textbbox((0, 0), "G", font=font)
+    tb = d.textbbox((0, 0), "Genspark", font=font)
+    d.text((round((106 + 36) * k) - tb[0], round(31 * k) - gb[1]), "Genspark", font=font, fill=255)
+    return trim_glyphs(np.array(im))
+
+
+def draw_meta_ai(size: int = 120) -> np.ndarray:
+    """Meta AI ring of eight dots plus "Meta AI" in Avenir Next Regular, bottom-right.
+
+    The ring is one text-height square with dots of radius 0.11 on a 0.33 circle,
+    then a quarter-height gap before the wordmark. Drawn with PIL ellipses and a
+    system font, so the asset contains zero source-image pixels.
+    """
+    import math
+
+    font = ImageFont.truetype("/System/Library/Fonts/Avenir Next.ttc", size, index=0)
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    tb = probe.textbbox((0, 0), "Meta AI", font=font)
+    pad = 8
+    text = Image.new("L", (tb[2] - tb[0] + 2 * pad, tb[3] - tb[1] + 2 * pad), 0)
+    ImageDraw.Draw(text).text((pad - tb[0], pad - tb[1]), "Meta AI", font=font, fill=255)
+    side = text.size[1]
+    logo = Image.new("L", (side, side), 0)
+    d = ImageDraw.Draw(logo)
+    c, ring, dot = side / 2, side * 0.33, side * 0.11
+    for k in range(8):
+        a = 2 * math.pi * k / 8
+        x, y = c + ring * math.cos(a), c + ring * math.sin(a)
+        d.ellipse((x - dot, y - dot, x + dot, y + dot), fill=255)
+    gap = int(side * 0.25)
+    im = Image.new("L", (side + gap + text.size[0], side), 0)
+    im.paste(logo, (0, 0))
+    im.paste(text, (side + gap, 0))
+    return trim_glyphs(np.array(im))
+
+
+def draw_vivo_ai(width: int = 240) -> np.ndarray:
+    """vivo's top-right AI-edit badge: three four-point sparkles (a large one, a
+    small one above-right, a medium one below-right) and a medium-weight "AI".
+
+    Proportions measured on a 1024 px wide export in a 400 x 150 unit box: large
+    sparkle at (70, 72) radius 68, small at (168, 33) radius 26, medium at
+    (147, 137) radius 42, and "AI" spanning x 232-400 with a 145 cap height.
+    """
+    k = width / 400
+    h = round(178 * k)
+    im = Image.new("L", (width, h), 0)
+    d = ImageDraw.Draw(im)
+    for cx, cy, r in ((70, 72, 68), (168, 33, 26), (147, 137, 42)):
+        d.polygon(_star_pts(cx * k, (cy + 14) * k, r * k, 0.30), fill=255)
+    probe = ImageDraw.Draw(Image.new("L", (10, 10)))
+    font = _fit_font(
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        lambda f: (b := probe.textbbox((0, 0), "AI", font=f))[3] - b[1] >= round(145 * k),
+        index=10,
+    )
+    bb = probe.textbbox((0, 0), "AI", font=font)
+    d.text((round(232 * k) - bb[0], round(19 * k) - bb[1]), "AI", font=font, fill=255)
+    return trim_glyphs(np.array(im))
+
+
+def draw_oppo_ai(width: int = 200) -> np.ndarray:
+    """OPPO / OnePlus bottom-right AI-edit badge: a white "AI" centered in a dark
+    rounded square. The silhouette is the glyphs only; the square is darker than its
+    surroundings, so it carries no white top-hat response."""
+    im = Image.new("L", (width, width), 0)
+    d = ImageDraw.Draw(im)
+    probe = ImageDraw.Draw(Image.new("L", (10, 10)))
+    font = _fit_font(
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        lambda f: (b := probe.textbbox((0, 0), "AI", font=f))[3] - b[1] >= round(width * 0.42),
+        index=0,
+    )
+    bb = probe.textbbox((0, 0), "AI", font=font)
+    d.text(
+        (round((width - (bb[2] - bb[0])) / 2) - bb[0], round((width - (bb[3] - bb[1])) / 2) - bb[1]),
+        "AI",
+        font=font,
+        fill=255,
+    )
+    return trim_glyphs(np.array(im))
 
 
 _CUSTOM_RENDERERS = {
     "catlogo_alpha.png": draw_catlogo,
     "microsoft_alpha.png": draw_msbadge,
-    "samsung_en_alpha.png": draw_samsung_en,
+    "mindvideo_alpha.png": draw_mindvideo,
+    "higgsfield_alpha.png": draw_higgsfield,
+    "capcut_alpha.png": draw_capcut,
+    "jianying_alpha.png": draw_jianying,
     "wan_alpha.png": draw_wan,
+    "genspark_alpha.png": draw_genspark,
+    "meta_ai_alpha.png": draw_meta_ai,
+    "vivo_ai_alpha.png": draw_vivo_ai,
+    "oppo_ai_alpha.png": draw_oppo_ai,
 }
 
 

@@ -3,27 +3,25 @@
 from __future__ import annotations
 
 import logging
+import re
+import shutil
 from contextlib import closing
 from dataclasses import dataclass, replace
 from importlib import import_module
 from math import gcd
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from remove_ai_watermarks import metadata
 from remove_ai_watermarks._internal import (
     audio_codec,
     audio_dac,
-    audio_focalcodec,
     audio_io,
-    audio_mimi,
     audio_snac,
     audio_spectral,
-    audio_vocoder,
     audioseal,
     perth,
     silentcipher,
-    silentcipher16,
     wavmark,
 )
 from remove_ai_watermarks._internal.audio_quality import (
@@ -49,6 +47,7 @@ from remove_ai_watermarks._internal.constants import (
     AUDIO_OUTPUT_EXTENSIONS,
     AUDIO_VENDORS,
     AUDIO_VOCODER_DEVICES,
+    AudioDevice,
     AudioMethod,
     AudioProfile,
     AudioScheme,
@@ -63,14 +62,15 @@ from remove_ai_watermarks._internal.constants import (
 
 log = logging.getLogger(__name__)
 AudioWatermarkStatus = Literal["detected", "not_detected", "unverified"]
-_NAMED_SCHEMES = ("audioseal", "wavmark", "perth", "silentcipher", "silentcipher16")
+AudioRemovalOutcome = Literal["verified_removed", "regenerated_unverified", "retained", "skipped"]
+AudioAllOutcome = Literal["verified_removed", "regenerated_unverified", "retained", "preserved", "metadata_only"]
+_NAMED_SCHEMES = ("audioseal", "wavmark", "perth", "silentcipher")
 _AUTO_SCHEMES = ("audioseal", "wavmark", "perth")
 _AUTO_PROFILES: dict[AudioScheme, tuple[AudioProfile, ...]] = {
     "audioseal": ("spectral", "combined"),
     "wavmark": ("encodec", "combined"),
     "perth": ("spectral", "combined"),
     "silentcipher": ("encodec", "combined"),
-    "silentcipher16": ("encodec", "combined"),
     "all": ("combined",),
     "auto": ("spectral", "combined"),
 }
@@ -80,7 +80,6 @@ AudioModelReading = (
     | wavmark.WavMarkSignatureReading
     | perth.PerthReading
     | silentcipher.SilentCipherReading
-    | silentcipher16.SilentCipher16Reading
 )
 _MAX_WHOLE_SECONDS = 30
 _MAX_WHOLE_VALUES = 16_000_000
@@ -96,6 +95,9 @@ class AudioWindowReading:
     reading: AudioModelReading | None
     error: str | None = None
     inapplicable: bool = False
+    # The reading is kept but is not evidence of absence: AudioSeal excluded a
+    # stationary tonal span and the rest did not fire.
+    unverified: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,32 @@ class AudioProvenanceReport:
     detections: tuple[AudioDetection, ...]
     caveats: tuple[str, ...]
     recommended_recipe: str | None = None
+    is_ai_generated: Literal[True] | None = None
+    confidence: Literal["high", "unknown"] = "unknown"
+    platform: str | None = None
+    has_ai_metadata: bool = False
+    resolved_vendor: str | None = None
+    invisible_watermark_hints: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+
+        has_meta = bool(self.metadata_markers)
+        claims_ai = markers_claim_ai(self.metadata_markers)
+        vendor = self.resolved_vendor or _canonical_audio_vendor(None, self.metadata_markers)
+        hints = self.invisible_watermark_hints or _audio_invisible_watermark_hints(self.metadata_markers, vendor=vendor)
+        has_signal = claims_ai or self.watermark_status == "detected"
+        is_ai: Literal[True] | None = True if (self.is_ai_generated or has_signal) else None
+        conf: Literal["high", "unknown"] = "high" if is_ai else "unknown"
+        plat = self.platform or (
+            metadata.platform_from_container_metadata(self.metadata_markers) if claims_ai else None
+        )
+        object.__setattr__(self, "has_ai_metadata", has_meta)
+        object.__setattr__(self, "is_ai_generated", is_ai)
+        object.__setattr__(self, "confidence", conf)
+        object.__setattr__(self, "platform", plat)
+        object.__setattr__(self, "resolved_vendor", vendor)
+        object.__setattr__(self, "invisible_watermark_hints", hints)
 
 
 @dataclass(frozen=True)
@@ -146,6 +174,15 @@ class AudioMetadataResult:
     remaining: dict[str, str]
 
 
+def _canonical_audio_vendor(explicit_vendor: str | None, markers: dict[str, str]) -> str | None:
+    if explicit_vendor is not None:
+        return explicit_vendor
+    meta_vendor = _audio_metadata_vendor(markers)
+    if meta_vendor == "google_synthid":
+        return "google"
+    return meta_vendor
+
+
 @dataclass(frozen=True)
 class AudioRemovalResult:
     """A completed output or a no-target skip, with its verification scope."""
@@ -164,6 +201,30 @@ class AudioRemovalResult:
     bandwidth_kbps: float | None = None
     vocoder_device: str | None = None
     quality_passed: bool | None = None
+    resolved_vendor: str | None = None
+    source_detected: bool = False
+    regenerated: bool = False
+    waveform_action: Literal["regenerated", "skipped"] = "skipped"
+    removal_outcome: AudioRemovalOutcome = "skipped"
+
+    def __post_init__(self) -> None:
+        detected = self.before.watermark_status == "detected"
+        regenerated = not self.skipped and self.output is not None
+        action: Literal["regenerated", "skipped"] = "regenerated" if regenerated else "skipped"
+        if not regenerated:
+            outcome: AudioRemovalOutcome = "skipped"
+        elif self.verified_removed is True:
+            outcome = "verified_removed"
+        elif self.verified_removed is False:
+            outcome = "retained"
+        else:
+            outcome = "regenerated_unverified"
+        vendor = self.resolved_vendor or self.before.resolved_vendor
+        object.__setattr__(self, "resolved_vendor", vendor)
+        object.__setattr__(self, "source_detected", detected)
+        object.__setattr__(self, "regenerated", regenerated)
+        object.__setattr__(self, "waveform_action", action)
+        object.__setattr__(self, "removal_outcome", outcome)
 
 
 @dataclass(frozen=True)
@@ -176,6 +237,40 @@ class AudioAllResult:
     remaining_metadata: dict[str, str]
     invisible_applied: bool
     invisible_result: AudioRemovalResult | None = None
+    resolved_vendor: str | None = None
+    source_detected: bool = False
+    regenerated: bool = False
+    waveform_action: Literal["regenerated", "transcoded", "preserved"] = "preserved"
+    verified_removed: bool | None = None
+    removal_outcome: AudioAllOutcome = "metadata_only"
+
+    def __post_init__(self) -> None:
+        inv = self.invisible_result
+        regenerated = bool(self.invisible_applied and inv is not None and inv.regenerated)
+        if regenerated and inv is not None and inv.removal_outcome != "skipped":
+            action: Literal["regenerated", "transcoded", "preserved"] = "regenerated"
+            outcome: AudioAllOutcome = inv.removal_outcome
+            verified = inv.verified_removed
+        elif inv is None:
+            action = "preserved"
+            outcome = "metadata_only"
+            verified = None
+        else:
+            action = "transcoded" if self.source.suffix.lower() != self.output.suffix.lower() else "preserved"
+            outcome = "preserved"
+            verified = None
+        vendor = (
+            self.resolved_vendor
+            or (inv.resolved_vendor if inv is not None else None)
+            or _canonical_audio_vendor(None, self.detected_metadata)
+        )
+        detected = inv.source_detected if inv is not None else False
+        object.__setattr__(self, "resolved_vendor", vendor)
+        object.__setattr__(self, "source_detected", detected)
+        object.__setattr__(self, "regenerated", regenerated)
+        object.__setattr__(self, "waveform_action", action)
+        object.__setattr__(self, "verified_removed", verified)
+        object.__setattr__(self, "removal_outcome", outcome)
 
 
 @dataclass(frozen=True)
@@ -237,6 +332,10 @@ def _source(source: str | Path, stream: int) -> tuple[Path, audio_io.AudioStream
     return path, info
 
 
+def _verified(window: AudioWindowReading) -> bool:
+    return window.reading is not None and not window.unverified
+
+
 def _status(
     whole: AudioModelReading | None,
     windows: tuple[AudioWindowReading, ...],
@@ -249,11 +348,9 @@ def _status(
     ):
         return "detected"
     whole_verified = (
-        bool(whole_segments) and all(s.reading is not None for s in whole_segments)
-        if whole_segments
-        else whole is not None
+        bool(whole_segments) and all(_verified(s) for s in whole_segments) if whole_segments else whole is not None
     )
-    if whole_verified and windows and all(w.reading is not None for w in windows):
+    if whole_verified and windows and all(_verified(w) for w in windows):
         return "not_detected"
     return "unverified"
 
@@ -274,17 +371,55 @@ def _model_samples(samples: NDArray[Any], sample_rate: int) -> NDArray[Any]:
     factor = gcd(sample_rate, audioseal.SAMPLE_RATE)
     signal = import_module("scipy.signal")
     return np.asarray(
-        signal.resample_poly(samples, audioseal.SAMPLE_RATE // factor, sample_rate // factor), dtype=np.float32
+        signal.resample_poly(samples, audioseal.SAMPLE_RATE // factor, sample_rate // factor, axis=0), dtype=np.float32
     )
+
+
+def _window_reading(
+    start: int, end: int, reading: AudioModelReading | None, error: str | None = None, inapplicable: bool = False
+) -> AudioWindowReading:
+    """Build a decoder window, marking a kept reading that is not complete evidence."""
+    unverified = reading is not None and not reading.assessable
+    return AudioWindowReading(start, end, reading, error, inapplicable=inapplicable, unverified=unverified)
+
+
+class _EarlyDetectedStop(Exception):
+    """Internal signal to stop candidate post-verification on the first positive window."""
+
+
+def _read_prepared_model(
+    model: Any,
+    prepared: NDArray[Any],
+    raw_len: int,
+    rate: int,
+    scheme: str,
+    *,
+    tonal_mask: NDArray[Any] | None = None,
+) -> tuple[AudioModelReading | None, str | None, bool]:
+    if scheme in {"wavmark", "perth"} and len(prepared) < 16000:
+        return None, "Audio is shorter than one complete model window", True
+    try:
+        if scheme == "audioseal" and tonal_mask is not None and accepts_kwarg(audioseal.read, "mask"):
+            return audioseal.read(model, prepared, mask=tonal_mask), None, False
+        decoder = {"audioseal": audioseal.read, "wavmark": wavmark.read, "perth": perth.read}[scheme]
+        return decoder(model, prepared), None, False
+    except RuntimeError as exc:
+        log.warning(
+            "Audio decoder check failed: scheme=%s sample_rate=%s sample_count=%s error=%s",
+            scheme,
+            rate,
+            raw_len,
+            exc,
+        )
+        return None, str(exc), False
 
 
 def _read_model(
     model: Any, samples: NDArray[Any], rate: int, scheme: str, *, native_audioseal: bool = False
 ) -> tuple[AudioModelReading | None, str | None, bool]:
-    if scheme in {"silentcipher", "silentcipher16"}:
-        backend = silentcipher16 if scheme == "silentcipher16" else silentcipher
+    if scheme == "silentcipher":
         try:
-            return backend.read(model, samples, sample_rate=rate), None, False
+            return silentcipher.read(model, samples, sample_rate=rate), None, False
         except (RuntimeError, ValueError) as exc:
             log.warning(
                 "SilentCipher check failed: scheme=%s sample_rate=%s sample_count=%s error=%s",
@@ -297,46 +432,14 @@ def _read_model(
     # AudioSeal 0.2 does not resample internally. Some encoders, including the
     # published LTX marker, stamp at the native sample clock instead of 16 kHz.
     prepared = samples if native_audioseal else _model_samples(samples, rate)
-    if scheme in {"wavmark", "perth"} and len(prepared) < 16000:
-        return None, "Audio is shorter than one complete model window", True
-    try:
-        decoder = {"audioseal": audioseal.read, "wavmark": wavmark.read, "perth": perth.read}[scheme]
-        return decoder(model, prepared), None, False
-    except RuntimeError as exc:
-        log.warning(
-            "Audio decoder check failed: scheme=%s sample_rate=%s sample_count=%s error=%s",
-            scheme,
-            rate,
-            len(samples),
-            exc,
-        )
-        return None, str(exc), False
+    return _read_prepared_model(model, prepared, len(samples), rate, scheme)
 
 
-def _scan_audio(
-    source: Path, info: audio_io.AudioStreamInfo, scheme: str
+def _eval_openvoice_frames(
+    model: Any,
+    frames: NDArray[Any],
+    info: audio_io.AudioStreamInfo,
 ) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
-    checks, notes = _scan_audio_at_clock(source, info, scheme)
-    if scheme == "audioseal" and info.sample_rate in _AUDIOSEAL_NATIVE_SAMPLE_RATES:
-        native_checks, native_notes = _scan_audio_at_clock(source, info, scheme, native_audioseal=True)
-        checks += native_checks
-        notes = tuple(dict.fromkeys((*notes, *native_notes)))
-    if scheme == "wavmark":
-        signature_checks, signature_notes = _scan_openvoice_default(source, info)
-        checks += signature_checks
-        notes += signature_notes
-    return checks, notes
-
-
-def _scan_openvoice_default(
-    source: Path, info: audio_io.AudioStreamInfo
-) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
-    import numpy as np
-
-    model = wavmark.load_model()
-    reader = audio_io.read_audio(source, info, chunk_frames=wavmark.OPENVOICE_PREFIX_SAMPLES)
-    with closing(reader):
-        frames = next(reader, np.empty((0, info.channels), dtype=np.float32))
     channels: list[int | Literal["mix"]] = list(range(info.channels))
     if info.channels > 1:
         channels.append("mix")
@@ -387,84 +490,43 @@ def _scan_openvoice_default(
     return tuple(checks), notes
 
 
-def _scan_audio_at_clock(
-    source: Path, info: audio_io.AudioStreamInfo, scheme: str, *, native_audioseal: bool = False
+def _scan_audio(
+    source: Path, info: audio_io.AudioStreamInfo, scheme: str
 ) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
+    checks, notes = _scan_audio_multi(source, info, (scheme,))
+    return checks, notes
+
+
+_DEFAULT_SCAN_AUDIO = _scan_audio
+
+
+def scan_openvoice_default(
+    source: Path, info: audio_io.AudioStreamInfo
+) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
+    """Read only the OpenVoice prefix samples from ``source`` and evaluate the default signature."""
     import numpy as np
 
-    loader = {
-        "audioseal": audioseal.load_pinned_detector,
-        "wavmark": wavmark.load_model,
-        "perth": perth.load_model,
-        "silentcipher": silentcipher.load_model,
-        "silentcipher16": silentcipher16.load_model,
-    }[scheme]
-    model = loader()
-    channels: list[int | Literal["mix"]] = list(range(info.channels))
-    if info.channels > 1:
-        channels.append("mix")
-    windows: dict[int | Literal["mix"], list[AudioWindowReading]] = {channel: [] for channel in channels}
-    segments: dict[int | Literal["mix"], list[AudioWindowReading]] = {channel: [] for channel in channels}
-    count = 0
-    previous = np.empty((0, info.channels), dtype=np.float32)
-    window_seconds = {"silentcipher": silentcipher.WINDOW_SECONDS, "silentcipher16": silentcipher16.WINDOW_SECONDS}
-    window_frames = info.sample_rate * window_seconds.get(scheme, 1)
-    max_segment_frames = min(
-        _MAX_WHOLE_SECONDS * info.sample_rate,
-        max(window_frames, _MAX_WHOLE_VALUES // max(1, info.channels)),
-    )
-    segment_chunks: list[NDArray[Any]] = []
-    segment_start = 0
-    segment_len = 0
+    model = wavmark.load_model()
+    reader = audio_io.read_audio(source, info, chunk_frames=wavmark.OPENVOICE_PREFIX_SAMPLES)
+    with closing(reader):
+        frames = next(reader, np.empty((0, info.channels), dtype=np.float32))
+    return _eval_openvoice_frames(model, frames, info)
 
-    def flush_segment(block: NDArray[Any], start_frame: int, end_frame: int) -> None:
-        for channel in channels:
-            mono = block.mean(axis=1) if channel == "mix" else block[:, channel]
-            seg_reading, seg_error, seg_inapplicable = _read_model(
-                model, mono, info.sample_rate, scheme, native_audioseal=native_audioseal
-            )
-            segments[channel].append(
-                AudioWindowReading(start_frame, end_frame, seg_reading, seg_error, inapplicable=seg_inapplicable)
-            )
 
-    for frames in audio_io.read_audio(source, info, chunk_frames=window_frames):
-        if not np.isfinite(frames).all():
-            raise ValueError("Audio input contains nonfinite samples")
-        window, start = frames, count
-        if len(frames) < window_frames and len(previous):
-            window = np.concatenate((previous[-(window_frames - len(frames)) :], frames))
-            start = count + len(frames) - len(window)
-        for channel in channels:
-            mono = window.mean(axis=1) if channel == "mix" else window[:, channel]
-            reading, error, win_inapplicable = _read_model(
-                model, mono, info.sample_rate, scheme, native_audioseal=native_audioseal
-            )
-            windows[channel].append(
-                AudioWindowReading(start, count + len(frames), reading, error, inapplicable=win_inapplicable)
-            )
-        previous = frames
-        count += len(frames)
+_scan_openvoice_default = scan_openvoice_default
 
-        pending = frames
-        while len(pending):
-            if segment_len >= max_segment_frames:
-                joined_seg = np.concatenate(segment_chunks)
-                flush_segment(joined_seg, segment_start, segment_start + len(joined_seg))
-                overlap = joined_seg[-min(window_frames, max(0, max_segment_frames - 1), len(joined_seg)) :]
-                segment_start = segment_start + len(joined_seg) - len(overlap)
-                segment_chunks = [overlap] if len(overlap) else []
-                segment_len = len(overlap)
-            space = max_segment_frames - segment_len
-            take = pending[:space]
-            segment_chunks.append(take)
-            segment_len += len(take)
-            pending = pending[space:]
 
-    if segment_len > 0:
-        joined_seg = np.concatenate(segment_chunks)
-        flush_segment(joined_seg, segment_start, segment_start + len(joined_seg))
-
+def _finalize_scheme_detections(
+    scheme: str,
+    *,
+    native_audioseal: bool,
+    info: audio_io.AudioStreamInfo,
+    channels: list[int | Literal["mix"]],
+    windows: dict[int | Literal["mix"], list[AudioWindowReading]],
+    segments: dict[int | Literal["mix"], list[AudioWindowReading]],
+) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
     multi_segment = False
+    tonal = False
     detections: list[AudioDetection] = []
     for channel in channels:
         seg_tuple = tuple(segments[channel])
@@ -481,8 +543,6 @@ def _scan_audio_at_clock(
             decoder_rate = info.sample_rate if native_audioseal else audioseal.SAMPLE_RATE
         elif scheme == "silentcipher":
             decoder_rate = silentcipher.SAMPLE_RATE
-        elif scheme == "silentcipher16":
-            decoder_rate = silentcipher16.SAMPLE_RATE
         detections.append(
             AudioDetection(
                 scheme,
@@ -498,6 +558,7 @@ def _scan_audio_at_clock(
                 and all(w.inapplicable for w in intervals),
             )
         )
+        tonal = tonal or any(w.unverified for w in (*seg_tuple, *intervals))
     caveats = [
         f"{scheme} checks cover its pinned public model. "
         "Production-provider compatibility and general AI origin remain unverified."
@@ -509,17 +570,11 @@ def _scan_audio_at_clock(
             "A matching public-model mark does not identify LTX."
         )
     elif scheme == "silentcipher":
+        caveats.append("SilentCipher checks use the pinned 44.1 kHz model, including for 16 kHz input audio.")
+    if tonal:
         caveats.append(
-            "SilentCipher checks use the pinned 44.1 kHz model, including for 16 kHz input audio. "
-            "This receiver excludes the 16 kHz model. Separate silentcipher16 checks cover only an experimental "
-            "terminated eight-symbol pattern, not the incompatible SDK byte API or general 32-bit framing."
-        )
-    elif scheme == "silentcipher16":
-        caveats.append(
-            "SilentCipher-16k checks cover only an experimental terminated eight-symbol pattern. "
-            "payload_symbols contains seven ternary symbols, not bytes. The SDK byte API and general 32-bit "
-            "profile remain unqualified. Known-message recovery failed on exploratory tone and noise carriers. "
-            "A negative does not rule out other framing or certify erasure of every residual payload bit."
+            "AudioSeal readings exclude stationary tonal spans (pure tones, square or sawtooth waves), where the "
+            "public detector fires on unmarked audio; checks covering those spans are unverified, not negative."
         )
     if multi_segment:
         caveats.append("Long-clip decoding used bounded overlapping segments alongside all sample windows.")
@@ -531,54 +586,621 @@ def _scan_audio_at_clock(
     return tuple(detections), tuple(caveats)
 
 
-def _audio_metadata_vendor(markers: dict[str, str]) -> Literal["elevenlabs", "google_synthid"] | None:
-    """Identify proprietary AI-audio waveform vendors from pre-strip metadata."""
+class _WindowSegmentAccumulator:
+    """Shared tail-padded window and bounded overlapping-segment feeder for one sample clock."""
+
+    def __init__(
+        self,
+        *,
+        channels: int,
+        win_frames: int,
+        max_seg_frames: int,
+        on_window: Callable[[NDArray[Any], int, int], None],
+        on_segment: Callable[[NDArray[Any] | None, int, int, bool], None],
+    ) -> None:
+        import numpy as np
+
+        self._np = np
+        self.win_frames = win_frames
+        self.max_seg_frames = max_seg_frames
+        self._on_window = on_window
+        self._on_segment = on_segment
+        self._prev = np.empty((0, channels), dtype=np.float32)
+        self._count = 0
+        self._seg_chunks: list[NDArray[Any]] = []
+        self._seg_start = 0
+        self._seg_len = 0
+        self._win_count = 0
+        self._single_bounds: tuple[int, int] | None = None
+        self._seg_flushes = 0
+
+    def _flush_segment(self) -> None:
+        end_f = self._seg_start + self._seg_len
+        reuse_single = (
+            self._seg_flushes == 0 and self._win_count == 1 and self._single_bounds == (self._seg_start, end_f)
+        )
+        self._seg_flushes += 1
+        if reuse_single:
+            self._on_segment(None, self._seg_start, end_f, True)
+            return
+        block = self._seg_chunks[0] if len(self._seg_chunks) == 1 else self._np.concatenate(self._seg_chunks)
+        self._on_segment(block, self._seg_start, end_f, False)
+
+    def feed(self, frames: NDArray[Any]) -> None:
+        window, start = frames, self._count
+        if len(frames) < self.win_frames and len(self._prev):
+            window = self._np.concatenate((self._prev[-(self.win_frames - len(frames)) :], frames))
+            start = self._count + len(frames) - len(window)
+        end = self._count + len(frames)
+        if self._win_count == 0:
+            self._single_bounds = (start, end)
+        self._win_count += 1
+        self._on_window(window, start, end)
+        self._prev = frames
+        self._count = end
+
+        pending = frames
+        while len(pending):
+            if self._seg_len >= self.max_seg_frames:
+                joined_seg = (
+                    self._seg_chunks[0] if len(self._seg_chunks) == 1 else self._np.concatenate(self._seg_chunks)
+                )
+                self._seg_flushes += 1
+                self._on_segment(joined_seg, self._seg_start, self._seg_start + len(joined_seg), False)
+                overlap = joined_seg[-min(self.win_frames, max(0, self.max_seg_frames - 1), len(joined_seg)) :]
+                self._seg_start = self._seg_start + len(joined_seg) - len(overlap)
+                self._seg_chunks = [overlap] if len(overlap) else []
+                self._seg_len = len(overlap)
+            space = self.max_seg_frames - self._seg_len
+            take = pending[:space]
+            self._seg_chunks.append(take)
+            self._seg_len += len(take)
+            pending = pending[space:]
+
+    def finish(self) -> None:
+        if self._seg_len > 0:
+            self._flush_segment()
+
+
+def _scan_audio_multi(
+    source: Path,
+    info: audio_io.AudioStreamInfo,
+    schemes: tuple[str, ...],
+    *,
+    _stop_on_detected: bool = False,
+) -> tuple[tuple[AudioDetection, ...], tuple[str, ...]]:
+    """Decode the audio stream once via ffmpeg and share resampled 16 kHz windows across active decoders."""
+    import numpy as np
+
+    if not schemes:
+        return (), ()
+    loaders = {
+        "audioseal": audioseal.load_pinned_detector,
+        "wavmark": wavmark.load_model,
+        "perth": perth.load_model,
+        "silentcipher": silentcipher.load_model,
+    }
+    models = {name: loaders[name]() for name in schemes}
+    channels: list[int | Literal["mix"]] = list(range(info.channels))
+    if info.channels > 1:
+        channels.append("mix")
+
+    one_sec_schemes = tuple(s for s in schemes if s != "silentcipher")
+    has_audioseal = "audioseal" in one_sec_schemes
+    other_1s_schemes = tuple(s for s in one_sec_schemes if s != "audioseal")
+    has_native_audioseal = has_audioseal and info.sample_rate in _AUDIOSEAL_NATIVE_SAMPLE_RATES
+    has_openvoice = "wavmark" in one_sec_schemes
+    has_silentcipher = "silentcipher" in schemes
+
+    clock_keys: list[tuple[str, bool]] = [(s, False) for s in one_sec_schemes]
+    if has_native_audioseal:
+        clock_keys.append(("audioseal", True))
+
+    windows_1s: dict[tuple[str, bool], dict[int | Literal["mix"], list[AudioWindowReading]]] = {
+        ck: {ch: [] for ch in channels} for ck in clock_keys
+    }
+    segments_1s: dict[tuple[str, bool], dict[int | Literal["mix"], list[AudioWindowReading]]] = {
+        ck: {ch: [] for ch in channels} for ck in clock_keys
+    }
+    sc_windows: dict[int | Literal["mix"], list[AudioWindowReading]] = {ch: [] for ch in channels}
+    sc_segments: dict[int | Literal["mix"], list[AudioWindowReading]] = {ch: [] for ch in channels}
+
+    # Pending AudioSeal batch items:
+    # (target_dict, clock_key, target_channels, start_f, end_f, raw_len, samples_1d, tonal_mask_16k)
+    as_pending: list[
+        tuple[
+            dict[tuple[str, bool], dict[int | Literal["mix"], list[AudioWindowReading]]],
+            tuple[str, bool],
+            tuple[int | Literal["mix"], ...],
+            int,
+            int,
+            int,
+            NDArray[Any],
+            NDArray[Any],
+        ]
+    ] = []
+
+    def _flush_as_pending() -> None:
+        if not as_pending:
+            return
+        batch_items = list(as_pending)
+        as_pending.clear()
+        try:
+            readings = audioseal.read_batch(
+                models["audioseal"], [it[6] for it in batch_items], batch_size=8, masks=[it[7] for it in batch_items]
+            )
+            for (target_d, ck, ch_list, s_f, e_f, _r_len, _arr, _mask), r in zip(batch_items, readings, strict=True):
+                win_r = _window_reading(s_f, e_f, r)
+                for ch in ch_list:
+                    target_d[ck][ch].append(win_r)
+                if _stop_on_detected and r.detected:
+                    raise _EarlyDetectedStop
+        except RuntimeError:
+            for target_d, ck, ch_list, s_f, e_f, r_len, arr, mask in batch_items:
+                r, err, inapp = _read_prepared_model(
+                    models["audioseal"], arr, r_len, info.sample_rate, "audioseal", tonal_mask=mask
+                )
+                win_r = _window_reading(s_f, e_f, r, err, inapp)
+                for ch in ch_list:
+                    target_d[ck][ch].append(win_r)
+                if _stop_on_detected and r is not None and r.detected:
+                    raise _EarlyDetectedStop from None
+
+    def _channel_groups(
+        block: NDArray[Any],
+    ) -> tuple[list[tuple[tuple[int | Literal["mix"], ...], NDArray[Any]]], NDArray[Any]]:
+        if info.channels == 1:
+            mono = block[:, 0]
+            return ([((0,), mono)], _model_samples(mono[:, None], info.sample_rate))
+        if info.channels == 2 and np.array_equal(block[:, 0], block[:, 1]):
+            mono = block[:, 0]
+            return ([((0, 1, "mix"), mono)], _model_samples(mono[:, None], info.sample_rate))
+        cols = [block[:, idx] for idx in range(info.channels)]
+        cols.append(block.mean(axis=1))
+        mat = np.column_stack(cols)
+        groups: list[tuple[tuple[int | Literal["mix"], ...], NDArray[Any]]] = [
+            ((ch,), cols[pos]) for pos, ch in enumerate(channels)
+        ]
+        return groups, _model_samples(mat, info.sample_rate)
+
+    def _eval_1s(
+        target: dict[tuple[str, bool], dict[int | Literal["mix"], list[AudioWindowReading]]],
+        block: NDArray[Any],
+        start_f: int,
+        end_f: int,
+    ) -> None:
+        groups, prep_mat = _channel_groups(block)
+        raw_len = len(block)
+        for pos, (ch_list, mono) in enumerate(groups):
+            prep_16k = np.ascontiguousarray(prep_mat[:, pos], dtype=np.float32)
+            for s in other_1s_schemes:
+                r, err, inapp = _read_prepared_model(models[s], prep_16k, raw_len, info.sample_rate, s)
+                win_r = _window_reading(start_f, end_f, r, err, inapp)
+                for ch in ch_list:
+                    target[(s, False)][ch].append(win_r)
+                if _stop_on_detected and r is not None and r.detected:
+                    raise _EarlyDetectedStop
+            if has_audioseal:
+                # One tonal mask per window, shared with the native-clock item of the same samples.
+                tonal = audioseal.tonal_mask(prep_16k)
+                as_pending.append((target, ("audioseal", False), ch_list, start_f, end_f, raw_len, prep_16k, tonal))
+                if has_native_audioseal:
+                    as_pending.append(
+                        (
+                            target,
+                            ("audioseal", True),
+                            ch_list,
+                            start_f,
+                            end_f,
+                            raw_len,
+                            np.ascontiguousarray(mono, dtype=np.float32),
+                            tonal,
+                        )
+                    )
+            if len(as_pending) >= (8 if not has_native_audioseal else 16):
+                _flush_as_pending()
+        if target is segments_1s:
+            _flush_as_pending()
+
+    def _on_1s_segment(block: NDArray[Any] | None, start_f: int, end_f: int, reuse_single: bool) -> None:
+        _flush_as_pending()
+        if reuse_single or block is None:
+            for ck in clock_keys:
+                for ch in channels:
+                    segments_1s[ck][ch].append(windows_1s[ck][ch][0])
+            return
+        _eval_1s(segments_1s, block, start_f, end_f)
+
+    def _eval_sc(
+        target: dict[int | Literal["mix"], list[AudioWindowReading]],
+        block: NDArray[Any],
+        start_f: int,
+        end_f: int,
+    ) -> None:
+        for ch in channels:
+            mono = block.mean(axis=1) if ch == "mix" else block[:, ch]
+            r, err, inapp = _read_model(models["silentcipher"], mono, info.sample_rate, "silentcipher")
+            target[ch].append(_window_reading(start_f, end_f, r, err, inapp))
+            if _stop_on_detected and r is not None and r.detected:
+                raise _EarlyDetectedStop
+
+    def _on_sc_segment(block: NDArray[Any] | None, start_f: int, end_f: int, reuse_single: bool) -> None:
+        if reuse_single or block is None:
+            for ch in channels:
+                sc_segments[ch].append(sc_windows[ch][0])
+            return
+        _eval_sc(sc_segments, block, start_f, end_f)
+
+    win_frames_1s = info.sample_rate
+    acc_1s = (
+        _WindowSegmentAccumulator(
+            channels=info.channels,
+            win_frames=win_frames_1s,
+            max_seg_frames=min(
+                _MAX_WHOLE_SECONDS * info.sample_rate,
+                max(win_frames_1s, _MAX_WHOLE_VALUES // max(1, info.channels)),
+            ),
+            on_window=lambda w, s, e: _eval_1s(windows_1s, w, s, e),
+            on_segment=_on_1s_segment,
+        )
+        if clock_keys
+        else None
+    )
+
+    win_frames_sc = info.sample_rate * silentcipher.WINDOW_SECONDS
+    acc_sc = (
+        _WindowSegmentAccumulator(
+            channels=info.channels,
+            win_frames=win_frames_sc,
+            max_seg_frames=min(
+                _MAX_WHOLE_SECONDS * info.sample_rate,
+                max(win_frames_sc, _MAX_WHOLE_VALUES // max(1, info.channels)),
+            ),
+            on_window=lambda w, s, e: _eval_sc(sc_windows, w, s, e),
+            on_segment=_on_sc_segment,
+        )
+        if has_silentcipher
+        else None
+    )
+    sc_buf: list[NDArray[Any]] = []
+    sc_buf_len = 0
+
+    ov_parts: list[NDArray[Any]] = []
+    ov_len = 0
+
+    read_chunk = win_frames_sc if (acc_sc is not None and acc_1s is None and not has_openvoice) else win_frames_1s
+    early_stopped = False
+    reader = audio_io.read_audio(source, info, chunk_frames=read_chunk)
+    try:
+        with closing(reader):
+            for frames in reader:
+                if not np.isfinite(frames).all():
+                    raise ValueError("Audio input contains nonfinite samples")
+                if has_openvoice and ov_len < wavmark.OPENVOICE_PREFIX_SAMPLES:
+                    take_ov = frames[: wavmark.OPENVOICE_PREFIX_SAMPLES - ov_len]
+                    ov_parts.append(take_ov)
+                    ov_len += len(take_ov)
+
+                if acc_1s is not None:
+                    acc_1s.feed(frames)
+
+                if acc_sc is not None:
+                    if read_chunk == win_frames_sc:
+                        acc_sc.feed(frames)
+                    else:
+                        rem_sc = frames
+                        while len(rem_sc):
+                            take_n = min(len(rem_sc), win_frames_sc - sc_buf_len)
+                            sc_buf.append(rem_sc[:take_n])
+                            sc_buf_len += take_n
+                            rem_sc = rem_sc[take_n:]
+                            if sc_buf_len == win_frames_sc:
+                                acc_sc.feed(np.concatenate(sc_buf) if len(sc_buf) > 1 else sc_buf[0])
+                                sc_buf = []
+                                sc_buf_len = 0
+
+        if acc_1s is not None:
+            acc_1s.finish()
+        _flush_as_pending()
+
+        if acc_sc is not None:
+            if sc_buf_len > 0:
+                acc_sc.feed(np.concatenate(sc_buf) if len(sc_buf) > 1 else sc_buf[0])
+            acc_sc.finish()
+    except _EarlyDetectedStop:
+        early_stopped = True
+        as_pending.clear()
+
+    all_detections: list[AudioDetection] = []
+    all_caveats: list[str] = []
+    for s in schemes:
+        if s == "silentcipher":
+            dets, notes = _finalize_scheme_detections(
+                "silentcipher",
+                native_audioseal=False,
+                info=info,
+                channels=channels,
+                windows=sc_windows,
+                segments=sc_segments,
+            )
+            all_detections.extend(dets)
+            all_caveats.extend(notes)
+            continue
+        dets, notes = _finalize_scheme_detections(
+            s,
+            native_audioseal=False,
+            info=info,
+            channels=channels,
+            windows=windows_1s[(s, False)],
+            segments=segments_1s[(s, False)],
+        )
+        if s == "audioseal" and has_native_audioseal:
+            nat_dets, nat_notes = _finalize_scheme_detections(
+                "audioseal",
+                native_audioseal=True,
+                info=info,
+                channels=channels,
+                windows=windows_1s[("audioseal", True)],
+                segments=segments_1s[("audioseal", True)],
+            )
+            dets = (*dets, *nat_dets)
+            notes = tuple(dict.fromkeys((*notes, *nat_notes)))
+        elif s == "wavmark" and not early_stopped:
+            ov_arr = (
+                np.concatenate(ov_parts)
+                if len(ov_parts) > 1
+                else (ov_parts[0] if ov_parts else np.empty((0, info.channels), dtype=np.float32))
+            )
+            sig_dets, sig_notes = _eval_openvoice_frames(models["wavmark"], ov_arr, info)
+            dets = (*dets, *sig_dets)
+            notes = (*notes, *sig_notes)
+        all_detections.extend(dets)
+        all_caveats.extend(notes)
+    return tuple(all_detections), tuple(all_caveats)
+
+
+_SHORT_AUDIO_VENDOR_RE = re.compile(r"(?<![^\W_])(cartesia|inworld|mirelo|suno|udio)(?:ai)?\d*(?![^\W_])")
+
+
+def _audio_soft_binding_entries(markers: dict[str, str]) -> tuple[Any, ...]:
+    if not markers or not (alg := markers.get("soft_binding_algorithm")):
+        return ()
+    from remove_ai_watermarks._internal.c2pa import soft_binding_registry_entries_in
+
+    return soft_binding_registry_entries_in(alg.encode())
+
+
+def _has_proprietary_audio_soft_binding_watermark(markers: dict[str, str]) -> bool:
+    """Return True when AI-claiming C2PA declares a non-public watermark soft binding (never a fingerprint)."""
+    from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+
+    if not markers_claim_ai(markers):
+        return False
+    entries = _audio_soft_binding_entries(markers)
+    watermark_algs = [e.algorithm.casefold() for e in entries if e.kind == "watermark"]
+    if not watermark_algs:
+        return False
+    public_tokens = ("audioseal", "wavmark", "perth", "silentcipher")
+    return any(not any(tok in alg for tok in public_tokens) for alg in watermark_algs)
+
+
+_AUDIO_VENDOR_WATERMARK_HINTS: dict[str, str] = {
+    "google": "SynthID",
+    "google_synthid": "SynthID",
+    "producer": "SynthID",
+    "elevenlabs": "ElevenLabs Audio Watermark",
+    "cartesia": "Cartesia Sonic Watermark",
+    "inworld": "Inworld TTS Watermark",
+    "mirelo": "AudioSeal (Mirelo)",
+    "amazon": "Amazon Nova Sonic Watermark",
+}
+
+
+def _audio_invisible_watermark_hints(
+    markers: dict[str, str],
+    *,
+    vendor: str | None = None,
+) -> tuple[str, ...]:
+    """Name metadata-declared audio watermark schemes and policy hints without decoding samples."""
+    if not markers:
+        return ()
+    from remove_ai_watermarks._internal.c2pa import c2pa_watermark_soft_binding_hints
+
+    hints = c2pa_watermark_soft_binding_hints(markers)
+    eff_vendor = _audio_metadata_vendor(markers) if vendor is None else vendor
+    if eff_vendor is not None and (vendor_hint := _AUDIO_VENDOR_WATERMARK_HINTS.get(eff_vendor)):
+        hints.add(vendor_hint)
+    return tuple(sorted(hints))
+
+
+AudioMetadataVendor = Literal[
+    "elevenlabs",
+    "google_synthid",
+    "producer",
+    "cartesia",
+    "mirelo",
+    "inworld",
+    "bytedance",
+    "amazon",
+    "xai",
+    "alibaba",
+    "minimax",
+    "meta",
+    "microsoft",
+    "resemble",
+    "openai",
+    "suno",
+    "udio",
+]
+
+_UNCONDITIONAL_AUDIO_VENDOR_TOKENS: tuple[tuple[tuple[str, ...], AudioMetadataVendor], ...] = (
+    (("elevenlabs", "eleven labs"), "elevenlabs"),
+    (("producer.ai", "producer_ai", "google flow music"), "producer"),
+    (("resemble", "chatterbox"), "resemble"),
+    (("vibevoice", "vibe voice"), "microsoft"),
+    (("seed audio", "seed-tts", "seed_audio", "byteplus", "volcengine", "dreamina"), "bytedance"),
+    (("cosyvoice", "cozyvoice", "qwen audio", "qwen-tts", "alibaba", "tongyi"), "alibaba"),
+    (("minimax", "hailuo", "speech-02"), "minimax"),
+)
+
+_CLAIMS_AI_AUDIO_VENDOR_TOKENS: tuple[tuple[tuple[str, ...], AudioMetadataVendor], ...] = (
+    (("amazon", "bedrock", "nova sonic"), "amazon"),
+    (("xai", "grok"), "xai"),
+    (("meta platforms", "meta ai", "meta_ai", "meta media foundation", "muse video", "muse audio"), "meta"),
+    (("openai",), "openai"),
+    (("microsoft",), "microsoft"),
+)
+
+_TC260_AUDIO_VENDORS: dict[str, AudioMetadataVendor] = {
+    "ByteDance": "bytedance",
+    "Alibaba": "alibaba",
+    "MiniMax": "minimax",
+}
+
+
+def _audio_metadata_vendor(markers: dict[str, str]) -> AudioMetadataVendor | None:
+    """Identify AI-audio waveform vendors from pre-strip C2PA, TC260, or container metadata.
+
+    An explicit Google SynthID marker wins over generator and editor names.
+    Invalid C2PA credentials never resolve a C2PA-backed vendor.
+    """
     if not markers:
         return None
-    from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+    from remove_ai_watermarks._internal.c2pa import c2pa_info_has_invalid_credential, markers_claim_ai
     from remove_ai_watermarks._internal.constants import SYNTHID_EDIT_SIGNERS
+    from remove_ai_watermarks._internal.tc260_producers import producer_for_code
 
+    c2pa = {} if c2pa_info_has_invalid_credential(markers) else markers
     identity_text = " ".join(
         (
-            markers.get("claim_generator", ""),
-            markers.get("issuer", ""),
-            markers.get("ai_tool", ""),
+            c2pa.get("claim_generator", ""),
+            c2pa.get("issuer", ""),
+            c2pa.get("ai_tool", ""),
+            c2pa.get("ai_disclosure", ""),
+            markers.get("audio_generator", ""),
+            markers.get("app_aigc", ""),
         )
     ).casefold()
-    if "elevenlabs" in identity_text or "eleven labs" in identity_text:
-        return "elevenlabs"
-    synthid_marker = markers.get("synthid_watermark", "").casefold()
-    soft_binding_text = f"{markers.get('soft_binding_algorithm', '')} {markers.get('soft_binding', '')}".casefold()
+    synthid_marker = c2pa.get("synthid_watermark", "").casefold()
+    soft_binding_text = f"{c2pa.get('soft_binding_algorithm', '')} {c2pa.get('soft_binding', '')}".casefold()
     if "google" in synthid_marker or ("google" in soft_binding_text and "synthid" in soft_binding_text):
         return "google_synthid"
+    # Whole words only: "udio" is inside "audio" and "studio". A trailing "AI"
+    # ("SunoAI") and digits ("Suno4") are part of the same name.
+    if (name := _SHORT_AUDIO_VENDOR_RE.search(identity_text)) is not None:
+        return cast('Literal["cartesia", "inworld", "mirelo", "suno", "udio"]', name[1])
+    for tokens, vendor in _UNCONDITIONAL_AUDIO_VENDOR_TOKENS:
+        if any(t in identity_text for t in tokens):
+            return vendor
+    if "audioseal" in soft_binding_text:
+        return "mirelo"
+    if "perth" in soft_binding_text:
+        return "resemble"
+    if "wavmark" in soft_binding_text:
+        return "microsoft"
+    claims_ai = markers_claim_ai(markers)
+    if claims_ai:
+        if "xai_signature" in markers:
+            return "xai"
+        for tokens, vendor in _CLAIMS_AI_AUDIO_VENDOR_TOKENS:
+            if any(t in identity_text for t in tokens):
+                return vendor
+        if "openai" in synthid_marker:
+            return "openai"
+    tc260_row = producer_for_code(markers.get("aigc_producer", ""))
+    if tc260_row is not None and (tc_vendor := _TC260_AUDIO_VENDORS.get(tc260_row.vendor)):
+        return tc_vendor
     has_google_identity = "google" in identity_text and not any(
         signer.decode("utf-8", errors="ignore").casefold() in identity_text for signer in SYNTHID_EDIT_SIGNERS
     )
-    if has_google_identity and ("synthid_watermark" in markers or markers_claim_ai(markers)):
+    if has_google_identity and (synthid_marker or claims_ai):
         return "google_synthid"
     return None
+
+
+audio_metadata_vendor = _audio_metadata_vendor
+
+_CERTIFIED_AUTO_AUDIO_VENDORS: frozenset[str] = frozenset(
+    {"google", "google_synthid", "elevenlabs", "producer", "meta"}
+)
+CERTIFIED_AUTO_AUDIO_VENDORS = _CERTIFIED_AUTO_AUDIO_VENDORS
+
+
+def has_certified_auto_audio_target(
+    markers: dict[str, str],
+    *,
+    vendor: str | None = None,
+    watermark_status: AudioWatermarkStatus = "unverified",
+) -> bool:
+    """Return True when metadata names a certified auto-scrub audio vendor or proprietary watermark soft binding."""
+    eff_vendor = _audio_metadata_vendor(markers) if vendor is None else vendor
+    if eff_vendor in _CERTIFIED_AUTO_AUDIO_VENDORS:
+        return True
+    return watermark_status != "detected" and _has_proprietary_audio_soft_binding_watermark(markers)
+
+
+def _can_use_dac(info: audio_io.AudioStreamInfo) -> bool:
+    return (_is_mono_or_stereo(info) or _is_tagged_surround(info)) and audio_dac.is_available()
+
+
+def should_auto_scrub_audio(
+    before: AudioProvenanceReport,
+    *,
+    method: AudioMethod,
+    explicit_vendor: str | None,
+) -> bool:
+    """Return True when provenance identifies a certified vendor or declared proprietary soft-binding watermark."""
+    if method != "auto" or explicit_vendor is not None:
+        return False
+    if not has_certified_auto_audio_target(
+        before.metadata_markers,
+        vendor=before.resolved_vendor,
+        watermark_status=before.watermark_status,
+    ):
+        return False
+    return _can_use_dac(before.stream)
+
+
+def resolve_audio_device(
+    requested: AudioDevice,
+    method: AudioProfile,
+) -> Literal["cpu", "mps", "cuda"]:
+    """Resolve ``auto`` to the fastest verified accelerator for neural audio codecs."""
+    if requested != "auto":
+        return requested
+    if method == "spectral":
+        return "cpu"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if method in {"dac", "snac"} and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        return "cpu"
+    return "cpu"
 
 
 def _recommend_audio_recipe(
     source: Path,
     *,
     info: audio_io.AudioStreamInfo,
-    markers: dict[str, str],
     watermark_status: AudioWatermarkStatus,
+    claims_ai: bool,
+    vendor: str | None,
 ) -> str | None:
     """Suggest an explicit read-only audio cleaning command without claiming hidden marks exist."""
-    from remove_ai_watermarks._internal.c2pa import markers_claim_ai
-
     in_ext = source.suffix.lower() or ".wav"
     out_ext = in_ext if in_ext in AUDIO_OUTPUT_EXTENSIONS else ".wav"
-    vendor = _audio_metadata_vendor(markers)
-    if vendor == "elevenlabs" or (vendor == "google_synthid" and _is_mono_or_stereo(info)):
+    is_synthid_vendor = vendor in {"google", "producer"} and _is_mono_or_stereo(info)
+    if vendor == "elevenlabs" or is_synthid_vendor:
         method = "auto" if vendor == "elevenlabs" else "dac"
         perm = "" if watermark_status == "detected" else " --allow-unverified"
         return f"remove-ai-watermarks audio all input{in_ext} -o clean{out_ext} --invisible --method {method}{perm}"
     if watermark_status == "detected":
         return f"remove-ai-watermarks audio all input{in_ext} -o clean{out_ext} --invisible"
-    if markers_claim_ai(markers):
+    if claims_ai:
         return f"remove-ai-watermarks audio metadata input{in_ext} --remove -o clean{in_ext}"
     return None
 
@@ -590,6 +1212,7 @@ def identify_audio(
     stream: int = 0,
     scheme: AudioScheme = "audioseal",
     _metadata_markers: dict[str, str] | None = None,
+    _stop_on_detected: bool = False,
 ) -> AudioProvenanceReport:
     """Inspect one audio track; missing decoders remain explicitly unverified.
 
@@ -599,7 +1222,7 @@ def identify_audio(
     scans every installed compatible decoder without requiring absent optional extras.
     """
     if scheme not in _AUTO_PROFILES:
-        raise ValueError("Audio scheme must be audioseal, wavmark, perth, silentcipher, silentcipher16, all, or auto")
+        raise ValueError("Audio scheme must be audioseal, wavmark, perth, silentcipher, all, or auto")
     path, info = _source(source, stream)
     digest = sha256_file(path)
     markers = dict(_metadata_markers) if _metadata_markers is not None else metadata.get_ai_metadata(path)
@@ -610,14 +1233,12 @@ def identify_audio(
         "wavmark": wavmark.is_available,
         "perth": perth.is_available,
         "silentcipher": silentcipher.is_available,
-        "silentcipher16": silentcipher16.is_available,
     }
     extras = {
         "audioseal": "audio-detect",
         "wavmark": "audio-wavmark",
         "perth": "audio-perth",
         "silentcipher": "audio-silentcipher",
-        "silentcipher16": "audio-silentcipher",
     }
     if not check_invisible:
         caveats.append("Audio watermark decoding was skipped.")
@@ -627,11 +1248,13 @@ def identify_audio(
         if scheme == "all":
             requested: tuple[str, ...] = _NAMED_SCHEMES
         elif scheme == "auto":
-            requested = _AUTO_SCHEMES
+            sb_text = f"{markers.get('soft_binding_algorithm', '')} {markers.get('soft_binding', '')}".casefold()
+            requested = (*_AUTO_SCHEMES, "silentcipher") if "silentcipher" in sb_text else _AUTO_SCHEMES
         else:
             requested = (scheme,)
-        found: list[AudioDetection] = []
         skipped_auto: list[str] = []
+        active_names: list[str] = []
+        by_scheme: dict[str, list[AudioDetection]] = {}
         for name in requested:
             if not availability[name]():
                 if scheme == "auto":
@@ -639,11 +1262,20 @@ def identify_audio(
                 else:
                     caveats.append(f"{name} decoding is unavailable; install remove-ai-watermarks[{extras[name]}].")
                     if len(requested) > 1:
-                        found.append(AudioDetection(name, 0, "unverified", None, ()))
+                        by_scheme[name] = [AudioDetection(name, 0, "unverified", None, ())]
                 continue
-            checks, notes = _scan_audio(path, info, name)
-            found.extend(checks)
+            active_names.append(name)
+        if _scan_audio is _DEFAULT_SCAN_AUDIO:
+            checks, notes = _scan_audio_multi(path, info, tuple(active_names), _stop_on_detected=_stop_on_detected)
+            for det in checks:
+                by_scheme.setdefault(det.scheme, []).append(det)
             caveats.extend(notes)
+        else:
+            for name in active_names:
+                checks, notes = _scan_audio(path, info, name)
+                by_scheme[name] = list(checks)
+                caveats.extend(notes)
+        found = [det for name in requested for det in by_scheme.get(name, ())]
         if scheme == "auto":
             if len(skipped_auto) == len(requested):
                 caveats.append("audioseal decoding is unavailable; install remove-ai-watermarks[audio-detect].")
@@ -662,8 +1294,63 @@ def identify_audio(
     if sha256_file(path) != digest:
         raise RuntimeError("Audio source changed during inspection")
     status = _aggregate(detections)
-    recipe = _recommend_audio_recipe(path, info=info, markers=markers, watermark_status=status)
-    return AudioProvenanceReport(path, digest, info, markers, status, detections, tuple(caveats), recipe)
+    from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+
+    claims_ai = markers_claim_ai(markers)
+    vendor = _canonical_audio_vendor(None, markers)
+    hints = _audio_invisible_watermark_hints(markers, vendor=vendor)
+    if not claims_ai and status != "detected" and ("issuer" in markers or "actions" in markers):
+        caveats.append(
+            f"A C2PA manifest signed by {markers.get('issuer', 'an unregistered signer')} records "
+            f"{markers.get('actions', 'no actions')} and no AI claim; "
+            "that is unknown, not proof that the audio is clean."
+        )
+    recipe = _recommend_audio_recipe(
+        path,
+        info=info,
+        watermark_status=status,
+        claims_ai=claims_ai,
+        vendor=vendor,
+    )
+    return AudioProvenanceReport(
+        path,
+        digest,
+        info,
+        markers,
+        status,
+        detections,
+        tuple(caveats),
+        recipe,
+        resolved_vendor=vendor,
+        invisible_watermark_hints=hints,
+    )
+
+
+def accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return whether ``fn`` accepts ``name`` either explicitly or via ``**kwargs``."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def clear_audio_model_caches() -> None:
+    """Clear in-process caches of neural audio codecs and watermark detectors without running GC."""
+    for mod in (audio_dac, audio_snac, audio_codec, audioseal, wavmark, perth, silentcipher):
+        clear_fn = getattr(mod, "clear_model_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+
+
+def release_audio_models() -> None:
+    """Release cached neural audio codecs and watermark detectors from CPU/GPU memory."""
+    from remove_ai_watermarks._internal.utils import empty_accelerator_cache
+
+    clear_audio_model_caches()
+    empty_accelerator_cache()
 
 
 def _missing_decoder_reason(report: AudioProvenanceReport) -> str | None:
@@ -685,17 +1372,53 @@ def verification_failure_reason(report: AudioProvenanceReport) -> str | None:
         for d in report.detections
     ):
         return "One or more audio decoder checks failed during output verification."
+    if any(w.unverified for d in report.detections for w in (*d.whole_segments, *d.windows)):
+        return audioseal.TONAL_UNVERIFIED_REASON
     return None
 
 
+def _tonal_gap_bounds(detection: AudioDetection) -> set[tuple[str, int, int]]:
+    return {
+        (kind, item.start_frame, item.end_frame)
+        for kind, items in (("whole", detection.whole_segments), ("window", detection.windows))
+        for item in items
+        if item.unverified
+    }
+
+
+def _is_preexisting_tonal_gap(before: list[AudioDetection], after: AudioDetection) -> bool:
+    """Whether ``after`` is unverified only in tonal AudioSeal spans already unverified in the source."""
+    if after.scheme != "audioseal" or not after.windows or not after.whole_segments or after.whole_clip_error:
+        return False
+    if not all(item.reading is not None for item in (*after.whole_segments, *after.windows)):
+        return False
+    return any(
+        source.status == "unverified" and _tonal_gap_bounds(after) <= _tonal_gap_bounds(source) for source in before
+    )
+
+
 def verification_outcome(before: AudioProvenanceReport, after: AudioProvenanceReport) -> bool | None:
-    """Return True only when every source-positive check has complete negative output coverage."""
+    """Return True only when every source-positive check has complete negative output coverage.
+
+    Checks that were not source-positive must be negative too, except an AudioSeal
+    check left open only by tonal spans that were already unverified in the source.
+    ``after.watermark_status`` then stays ``unverified`` with its tonal caveat.
+    """
     if after.watermark_status == "detected" or any(d.status == "detected" for d in after.detections):
         return False
-    if before.watermark_status != "detected" or after.watermark_status != "not_detected":
+    if before.watermark_status != "detected":
         return None
+    before_by_key: dict[tuple[str, int | Literal["mix"], int | None], list[AudioDetection]] = {}
+    for det in before.detections:
+        before_by_key.setdefault((det.scheme, det.channel, det.decoder_sample_rate), []).append(det)
     applicable_after = [d for d in after.detections if not d.inapplicable]
-    if not applicable_after or any(d.status != "not_detected" for d in applicable_after):
+    open_checks = [d for d in applicable_after if d.status != "not_detected"]
+    if not applicable_after or (after.watermark_status != "not_detected" and not open_checks):
+        return None
+    if not all(
+        _is_preexisting_tonal_gap(before_by_key.get((d.scheme, d.channel, d.decoder_sample_rate), []), d)
+        for d in open_checks
+    ):
         return None
     after_by_key: dict[tuple[str, int | Literal["mix"], int | None], list[AudioDetection]] = {}
     for det in applicable_after:
@@ -712,13 +1435,7 @@ def verification_outcome(before: AudioProvenanceReport, after: AudioProvenanceRe
 
 def _require_base_audio_runtime(method: str) -> None:
     if not audio_io.is_available() or not audio_spectral.is_available():
-        extra = (
-            "audio-vocoder"
-            if method == "bigvgan"
-            else "audio-codec"
-            if method in {"mimi", "focalcodec", "dac", "snac"}
-            else "audio"
-        )
+        extra = "audio-codec" if method in {"dac", "snac"} else "audio"
         raise ImportError(f"Audio processing requires 'remove-ai-watermarks[{extra}]' and ffmpeg")
 
 
@@ -726,22 +1443,16 @@ def require_audio_profile_runtime(method: AudioProfile) -> None:
     """Ensure runtime dependencies for a concrete audio processing profile are installed."""
     if method in {"encodec", "combined"} and not audio_codec.is_available():
         raise ImportError("Neural audio processing requires remove-ai-watermarks[audio-codec]")
-    if method == "mimi" and not audio_mimi.is_available():
-        raise ImportError("Mimi processing requires remove-ai-watermarks[audio-codec]")
-    if method == "focalcodec" and not audio_focalcodec.is_available():
-        raise ImportError("FocalCodec processing requires remove-ai-watermarks[audio-codec]")
     if method == "dac" and not audio_dac.is_available():
         raise ImportError("DAC processing requires remove-ai-watermarks[audio-codec]")
     if method == "snac" and not audio_snac.is_available():
         raise ImportError("SNAC processing requires remove-ai-watermarks[audio-codec]")
-    if method == "bigvgan" and not audio_vocoder.is_available():
-        raise ImportError("BigVGAN processing requires remove-ai-watermarks[audio-vocoder]")
     _require_base_audio_runtime(method)
 
 
 _SURROUND_51_LAYOUTS: frozenset[str] = frozenset({"5.1", "5.1(side)"})
 _SURROUND_71_LAYOUTS: frozenset[str] = frozenset({"7.1", "7.1(wide)", "7.1(wide-side)"})
-_RAW_CODEC_PROFILES: frozenset[str] = frozenset({"bigvgan", "mimi", "focalcodec", "dac", "snac"})
+_RAW_CODEC_PROFILES: frozenset[str] = frozenset({"dac", "snac"})
 
 
 def _is_mono_or_stereo(info: audio_io.AudioStreamInfo) -> bool:
@@ -754,20 +1465,23 @@ def _is_tagged_surround(info: audio_io.AudioStreamInfo) -> bool:
     )
 
 
+def can_dac_scrub_stream_layout(channels: int, channel_layout: str | None) -> bool:
+    """Return True when channel count/layout is supported by DAC mono/stereo/tagged-surround scrubbing."""
+    eff_layout = channel_layout or {1: "mono", 2: "stereo"}.get(channels)
+    supported = (
+        (channels in (1, 2) and eff_layout in {"mono", "stereo"})
+        or (channels == 6 and eff_layout in _SURROUND_51_LAYOUTS)
+        or (channels == 8 and eff_layout in _SURROUND_71_LAYOUTS)
+    )
+    return supported and audio_dac.is_available()
+
+
 def validate_audio_stream_for_profile(info: audio_io.AudioStreamInfo, method: AudioProfile) -> None:
-    """Validate channel layout and bounded full-track limits for a selected audio profile."""
+    """Validate channel layout for a selected audio profile."""
     if method in {"dac", "snac"}:
         label = "DAC" if method == "dac" else "SNAC"
         if not (_is_mono_or_stereo(info) or _is_tagged_surround(info)):
             raise ValueError(f"{label} requires a mono or stereo (or tagged 5.1/7.1) channel layout")
-    elif method in {"bigvgan", "mimi", "focalcodec"} and not _is_mono_or_stereo(info):
-        label = {"bigvgan": "BigVGAN", "mimi": "Mimi", "focalcodec": "FocalCodec"}[method]
-        raise ValueError(f"{label} requires a mono or stereo channel layout")
-    if method in {"bigvgan", "mimi"} and info.duration is not None:
-        label = "BigVGAN" if method == "bigvgan" else "Mimi"
-        est_frames = int(info.duration * info.sample_rate)
-        if est_frames > _MAX_WHOLE_SECONDS * info.sample_rate or est_frames * info.channels > _MAX_WHOLE_VALUES:
-            raise ValueError(f"{label} full-track processing is limited to 30 seconds and 16000000 sample values")
 
 
 def normalize_audio_vendor(vendor: str | None) -> str | None:
@@ -790,25 +1504,44 @@ def adaptive_auto_profiles(
 ) -> tuple[AudioProfile, ...]:
     """Select minimal-distortion candidate profiles matched to detected schemes and vendor cohorts."""
     explicit_vendor = _normalize_audio_vendor(vendor)
-    resolved_vendor = explicit_vendor or _audio_metadata_vendor(before.metadata_markers)
+    resolved_vendor = explicit_vendor or before.resolved_vendor
+    can_use_dac = _can_use_dac(before.stream)
     if resolved_vendor is not None:
-        can_use_dac = (
-            _is_mono_or_stereo(before.stream) or _is_tagged_surround(before.stream)
-        ) and audio_dac.is_available()
-        if resolved_vendor in {"google", "google_synthid"}:
+        if resolved_vendor in {"google", "producer"}:
             return ("dac", "combined") if can_use_dac else ("dac",)
-        if resolved_vendor in {"elevenlabs", "suno", "udio", "openai", "cartesia", "microsoft"}:
+        if resolved_vendor in {
+            "elevenlabs",
+            "suno",
+            "udio",
+            "openai",
+            "cartesia",
+            "microsoft",
+            "inworld",
+            "bytedance",
+            "amazon",
+            "alibaba",
+            "minimax",
+        }:
             return ("dac", "encodec", "combined") if can_use_dac else ("encodec", "combined")
         if resolved_vendor == "meta":
+            # A public-decoder match can coexist with Meta's proprietary audio signal.
+            fallback: AudioProfile = "spectral" if before.watermark_status == "detected" else "encodec"
+            return ("dac", fallback, "combined") if can_use_dac else (fallback, "combined")
+        if resolved_vendor == "xai":
             return ("spectral", "dac", "combined") if can_use_dac else ("spectral", "combined")
+        # Mirelo's mark (and C2PA AudioSeal soft bindings) is public AudioSeal.
+        if resolved_vendor == "mirelo":
+            return _AUTO_PROFILES["audioseal"]
         if resolved_vendor == "resemble":
             return ("dac", "spectral", "combined") if can_use_dac else ("spectral", "combined")
+    if before.watermark_status != "detected" and _has_proprietary_audio_soft_binding_watermark(before.metadata_markers):
+        return ("dac", "encodec", "combined") if can_use_dac else ("encodec", "combined")
     if scheme not in {"all", "auto"} or before.watermark_status != "detected":
         return _AUTO_PROFILES[scheme]
     detected = {item.scheme for item in before.detections if item.status == "detected"}
     if detected and detected <= {"audioseal", "perth"}:
         return ("spectral", "combined")
-    if detected and detected <= {"wavmark", "silentcipher", "silentcipher16"}:
+    if detected and detected <= {"wavmark", "silentcipher"}:
         return ("encodec", "combined")
     return ("combined",)
 
@@ -838,7 +1571,7 @@ def validate_audio_arguments(
     verify: bool,
     force: bool,
     bandwidth_kbps: float,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     allow_unverified: bool = False,
     vendor: str | None = None,
 ) -> tuple[AudioProfile, ...]:
@@ -847,15 +1580,13 @@ def validate_audio_arguments(
     if not verify and not (force or allow_unverified or explicit_vendor is not None):
         raise ValueError("Disabling verification requires force=True or allow_unverified=True")
     if method not in AUDIO_METHODS:
-        raise ValueError(
-            "Audio method must be auto, spectral, encodec, combined, bigvgan, mimi, focalcodec, dac, or snac"
-        )
+        raise ValueError("Audio method must be auto, spectral, encodec, combined, dac, or snac")
     if vocoder_device not in AUDIO_VOCODER_DEVICES:
-        raise ValueError("Vocoder device must be cpu, mps, or cuda")
-    if vocoder_device != "cpu" and method in {"spectral", "mimi", "focalcodec"}:
-        raise ValueError("A non-CPU vocoder device requires method=bigvgan, dac, snac, encodec, combined, or auto")
+        raise ValueError("Vocoder device must be auto, cpu, mps, or cuda")
+    if vocoder_device not in {"auto", "cpu"} and method == "spectral":
+        raise ValueError("A non-CPU vocoder device requires method=dac, snac, encodec, combined, or auto")
     if scheme not in _AUTO_PROFILES:
-        raise ValueError("Audio scheme must be audioseal, wavmark, perth, silentcipher, silentcipher16, all, or auto")
+        raise ValueError("Audio scheme must be audioseal, wavmark, perth, silentcipher, all, or auto")
     if method in {"auto", "encodec", "combined"} and bandwidth_kbps not in AUDIO_BANDWIDTHS_KBPS:
         raise ValueError("EnCodec bandwidth must be 6, 12, or 24 kbps")
     return _AUTO_PROFILES[scheme] if method == "auto" else (method,)
@@ -868,7 +1599,7 @@ def resolve_audio_profiles(
     verify: bool,
     force: bool,
     bandwidth_kbps: float,
-    vocoder_device: Literal["cpu", "mps", "cuda"],
+    vocoder_device: AudioDevice,
     allow_unverified: bool = False,
     vendor: str | None = None,
 ) -> tuple[AudioProfile, ...]:
@@ -897,11 +1628,16 @@ def remove_audio_invisible(
     method: AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: AudioScheme = "audioseal",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: AudioDevice = "auto",
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
     vendor: AudioVendor | None = None,
+    preserve_hf_hz: float | None = None,
+    max_duration_seconds: float | None = None,
+    progress_callback: Callable[[str, float], None] | None = None,
+    low_memory: bool = False,
+    before: AudioProvenanceReport | None = None,
 ) -> AudioRemovalResult:
     """Process audio and publish only a fully checked negative by default.
 
@@ -912,15 +1648,12 @@ def remove_audio_invisible(
     while keeping positive-detection and quality gates active; ``allow_positive=True``
     permits a still-positive output; ``allow_quality_override=True`` overrides a
     failed integrity gate; ``force=True`` remains an alias enabling all three.
-    Output files (.wav, .flac, .mp3, .m4a, .ogg, .opus) discard metadata and
-    preserve channel geometry.
-    Explicit bigvgan, mimi, and focalcodec are experimental bounded full-track
-    raw M/S profiles, excluded from auto; dac is selected by auto only when
-    pre-strip metadata identifies ElevenLabs or Google SynthID. None supplies a
-    SynthID verifier. Mimi, FocalCodec, and DAC use CPU float32 (fixed
-    32-quantizer Mimi; conditioned 50 Hz WavLM-to-Vocos FocalCodec; 3-codebook
-    44.1 kHz DAC); BigVGAN retains its selected device. Codec reconstruction
-    does not guarantee voice identity.
+    Output files (.wav, .flac, .mp3, .m4a, .ogg, .oga, .opus, .aac, .mka)
+    discard metadata and preserve channel geometry.
+    Auto routes ElevenLabs and Google SynthID metadata to DAC (44.1 kHz,
+    3-codebook, with default 14 kHz high-frequency preservation on >= 44.1 kHz
+    tracks) and falls back to SNAC/EnCodec/spectral as configured. Codec
+    reconstruction does not guarantee voice identity.
     """
     explicit_vendor = _normalize_audio_vendor(vendor)
     eff_allow_unverified = allow_unverified or explicit_vendor is not None
@@ -937,57 +1670,94 @@ def remove_audio_invisible(
     target, original = Path(output).expanduser(), Path(source).expanduser().resolve()
     if target.resolve() == original or (target.exists() and target.samefile(original)):
         raise ValueError("Audio output must differ from the source")
-    before = identify_audio(source, check_invisible=verify, stream=stream, scheme=scheme)
-    if method == "auto":
-        profiles = adaptive_auto_profiles(scheme, before, vendor=explicit_vendor)
-    eff_unverified = force or eff_allow_unverified
-    if not (eff_unverified or allow_positive) and before.watermark_status != "detected":
-        profile = profiles[0]
-        return AudioRemovalResult(
-            before.source,
-            None,
-            0,
-            before,
-            None,
-            None,
-            True,
-            {},
-            method=profile,
-            bandwidth_kbps=bandwidth_kbps if profile in {"encodec", "combined"} else None,
-            vocoder_device=vocoder_device if profile != "spectral" else None,
-        )
-    if not verify or before.watermark_status != "detected" or (not eff_unverified and _missing_decoder_reason(before)):
-        profiles = profiles[:1]
-    last: AudioVerificationIncomplete | None = None
-    for index, profile in enumerate(profiles):
-        is_last = index == len(profiles) - 1
-        try:
-            return _remove_audio_profile(
-                source,
-                output,
-                force=force and is_last,
-                verify=verify,
-                stream=stream,
+    if max_duration_seconds is not None and max_duration_seconds <= 0.0:
+        raise ValueError("max_duration_seconds must be positive")
+    if progress_callback is not None:
+        progress_callback("identify", 0.1)
+    try:
+        if before is not None:
+            if Path(before.source).expanduser().resolve() != original or sha256_file(original) != before.sha256:
+                raise ValueError("Supplied AudioProvenanceReport does not match the audio source")
+        else:
+            before = identify_audio(source, check_invisible=verify, stream=stream, scheme=scheme)
+        if (
+            max_duration_seconds is not None
+            and before.stream.duration is not None
+            and float(before.stream.duration) > max_duration_seconds
+        ):
+            dur_s = float(before.stream.duration)
+            raise ValueError(f"Audio duration {dur_s:.2f}s exceeds max_duration_seconds={max_duration_seconds:.2f}s")
+        if method == "auto":
+            profiles = adaptive_auto_profiles(scheme, before, vendor=explicit_vendor)
+        resolved_vendor = explicit_vendor or before.resolved_vendor
+        if should_auto_scrub_audio(before, method=method, explicit_vendor=explicit_vendor):
+            eff_allow_unverified = True
+        eff_unverified = force or eff_allow_unverified
+        if not (eff_unverified or allow_positive) and before.watermark_status != "detected":
+            if progress_callback is not None:
+                progress_callback("complete", 1.0)
+            profile = profiles[0]
+            return AudioRemovalResult(
+                before.source,
+                None,
+                0,
+                before,
+                None,
+                None,
+                True,
+                {},
                 method=profile,
-                bandwidth_kbps=bandwidth_kbps,
-                scheme=scheme,
-                _before=before,
-                vocoder_device=vocoder_device,
-                allow_unverified=eff_allow_unverified and is_last,
-                allow_positive=allow_positive and is_last,
-                allow_quality_override=allow_quality_override and is_last,
+                bandwidth_kbps=bandwidth_kbps if profile in {"encodec", "combined"} else None,
+                vocoder_device=vocoder_device if profile != "spectral" else None,
+                resolved_vendor=resolved_vendor,
             )
-        except AudioVerificationIncomplete as exc:
-            last = exc
-        except ImportError as exc:
-            if last is not None:
-                raise AudioVerificationIncomplete(
-                    last.before, last.after, f"Automatic fallback unavailable: {exc}"
-                ) from exc
-            raise
-    if last is None:
-        raise RuntimeError("No audio processing profile was attempted")
-    raise last
+        if (
+            not verify
+            or before.watermark_status != "detected"
+            or (not eff_unverified and _missing_decoder_reason(before))
+        ):
+            profiles = profiles[:1]
+        last: AudioVerificationIncomplete | None = None
+        for index, profile in enumerate(profiles):
+            is_last = index == len(profiles) - 1
+            if progress_callback is not None:
+                progress_callback("resynthesize", 0.35 + 0.45 * (index / max(len(profiles), 1)))
+            try:
+                result = _remove_audio_profile(
+                    source,
+                    output,
+                    force=force and is_last,
+                    verify=verify,
+                    stream=stream,
+                    method=profile,
+                    bandwidth_kbps=bandwidth_kbps,
+                    scheme=scheme,
+                    _before=before,
+                    vocoder_device=vocoder_device,
+                    allow_unverified=eff_allow_unverified and is_last,
+                    allow_positive=allow_positive and is_last,
+                    allow_quality_override=allow_quality_override and is_last,
+                    preserve_hf_hz=preserve_hf_hz,
+                )
+                if resolved_vendor is not None and result.resolved_vendor != resolved_vendor:
+                    result = replace(result, resolved_vendor=resolved_vendor)
+                if progress_callback is not None:
+                    progress_callback("complete", 1.0)
+                return result
+            except AudioVerificationIncomplete as exc:
+                last = exc
+            except ImportError as exc:
+                if last is not None:
+                    raise AudioVerificationIncomplete(
+                        last.before, last.after, f"Automatic fallback unavailable: {exc}"
+                    ) from exc
+                raise
+        if last is None:
+            raise RuntimeError("No audio processing profile was attempted")
+        raise last
+    finally:
+        if low_memory:
+            release_audio_models()
 
 
 def _remove_audio_profile(
@@ -1002,10 +1772,11 @@ def _remove_audio_profile(
     scheme: AudioScheme = "audioseal",
     _before: AudioProvenanceReport | None = None,
     _skip_post_verify: bool = False,
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: AudioDevice = "auto",
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
+    preserve_hf_hz: float | None = None,
 ) -> AudioRemovalResult:
     """Apply the selected audio profile and verify the saved candidate.
 
@@ -1022,10 +1793,11 @@ def _remove_audio_profile(
     if not verify and not eff_unverified:
         raise ValueError("Disabling verification requires force=True or allow_unverified=True")
     if method not in AUDIO_PROFILES:
-        raise ValueError("Audio method must be spectral, encodec, combined, bigvgan, mimi, focalcodec, dac, or snac")
+        raise ValueError("Audio method must be spectral, encodec, combined, dac, or snac")
     neural = method in {"encodec", "combined"}
     if neural and bandwidth_kbps not in AUDIO_BANDWIDTHS_KBPS:
         raise ValueError("EnCodec bandwidth must be 6, 12, or 24 kbps")
+    resolved_device = resolve_audio_device(vocoder_device, method)
     require_audio_profile_runtime(method)
     target = Path(output).expanduser()
     original = Path(source).expanduser().resolve()
@@ -1047,7 +1819,7 @@ def _remove_audio_profile(
             {},
             method=method,
             bandwidth_kbps=bandwidth_kbps if neural else None,
-            vocoder_device=vocoder_device if method in _RAW_CODEC_PROFILES else None,
+            vocoder_device=resolved_device if method in _RAW_CODEC_PROFILES else None,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -1090,11 +1862,11 @@ def _remove_audio_profile(
                     transformed,
                     before.stream.sample_rate,
                     bandwidth_kbps=bandwidth_kbps,
-                    device=vocoder_device,
+                    device=resolved_device,
                 )
             else:
                 stereo_mode: Literal["independent", "ms"] = "ms" if before.stream.channels == 2 else "independent"
-                if vocoder_device == "cpu":
+                if resolved_device == "cpu":
                     transformed = audio_codec.resynthesize_chunks(
                         transformed,
                         before.stream.sample_rate,
@@ -1107,18 +1879,16 @@ def _remove_audio_profile(
                         before.stream.sample_rate,
                         bandwidth_kbps=bandwidth_kbps,
                         stereo_mode=stereo_mode,
-                        device=vocoder_device,
+                        device=resolved_device,
                     )
-        if method == "bigvgan":
-            transformed = _vocode_full_track(transformed, before.stream.sample_rate, vocoder_device)
-        if method == "mimi":
-            transformed = _mimi_full_track(transformed, before.stream.sample_rate)
-        if method == "focalcodec":
-            transformed = _focalcodec_full_track(transformed, before.stream.sample_rate)
         if method == "dac":
-            transformed = _dac_full_track(transformed, before.stream.sample_rate, vocoder_device)
+            transformed = _dac_full_track(
+                transformed, before.stream.sample_rate, resolved_device, preserve_hf_hz=preserve_hf_hz
+            )
         if method == "snac":
-            transformed = _snac_full_track(transformed, before.stream.sample_rate, vocoder_device)
+            transformed = _snac_full_track(
+                transformed, before.stream.sample_rate, resolved_device, preserve_hf_hz=preserve_hf_hz
+            )
         frames_written = audio_io.write_audio(
             before.stream,
             staged,
@@ -1141,14 +1911,26 @@ def _remove_audio_profile(
                 before.metadata_markers,
                 method=method,
                 bandwidth_kbps=bandwidth_kbps if neural else None,
-                vocoder_device=vocoder_device if method in _RAW_CODEC_PROFILES else None,
+                vocoder_device=resolved_device if method in _RAW_CODEC_PROFILES else None,
             )
+        after_kwargs: dict[str, Any] = {"check_invisible": verify, "scheme": scheme}
+        if accepts_kwarg(identify_audio, "_stop_on_detected"):
+            after_kwargs["_stop_on_detected"] = not eff_positive
+        after = identify_audio(staged, **after_kwargs)
+        _require_no_ai_metadata(after.metadata_markers)
+        verified = verification_outcome(before, after)
+        enforce_audio_publication_gates(
+            before,
+            after,
+            verified=verified,
+            quality_ok=True,
+            force=force,
+            allow_unverified=allow_unverified,
+            allow_positive=allow_positive,
+            allow_quality_override=allow_quality_override,
+        )
         fidelity = measure_fidelity(before.source, before.stream, staged)
         quality_ok = audio_quality_passed(fidelity, lossy=staged.suffix.lower() in AUDIO_LOSSY_OUTPUT_EXTENSIONS)
-        after = identify_audio(staged, check_invisible=verify, scheme=scheme)
-        if after.metadata_markers:
-            raise RuntimeError(f"AI metadata remains in the processed audio: {sorted(after.metadata_markers)}")
-        verified = verification_outcome(before, after)
         enforce_audio_publication_gates(
             before,
             after,
@@ -1175,7 +1957,7 @@ def _remove_audio_profile(
         fidelity=fidelity,
         method=method,
         bandwidth_kbps=bandwidth_kbps if neural else None,
-        vocoder_device=vocoder_device if method in _RAW_CODEC_PROFILES else None,
+        vocoder_device=resolved_device if method in _RAW_CODEC_PROFILES else None,
         verification_scope=scope,
         quality_passed=quality_ok,
     )
@@ -1183,30 +1965,6 @@ def _remove_audio_profile(
 
 missing_decoder_reason = _missing_decoder_reason
 remove_audio_profile = _remove_audio_profile
-
-
-def _vocode_full_track(
-    chunks: Iterator[NDArray[Any]], sample_rate: int, device: Literal["cpu", "mps", "cuda"]
-) -> Iterator[NDArray[Any]]:
-    """Use the bounded collector without changing BigVGAN math or arguments."""
-    samples = _collect_full_track(chunks, sample_rate, "BigVGAN")
-    yield audio_vocoder.resynthesize(samples, sample_rate, device=device, local_files_only=False)
-
-
-def _mimi_full_track(chunks: Iterator[NDArray[Any]], sample_rate: int) -> Iterator[NDArray[Any]]:
-    """Apply the explicit experimental CPU Mimi profile to one complete track."""
-    samples = _collect_full_track(chunks, sample_rate, "Mimi")
-    yield audio_mimi.resynthesize(samples, sample_rate, local_files_only=False)
-
-
-def _focalcodec_full_track(chunks: Iterator[NDArray[Any]], sample_rate: int) -> Iterator[NDArray[Any]]:
-    """Apply the explicit experimental CPU FocalCodec feature profile across short or long tracks."""
-    yield from _stream_neural_track(
-        chunks,
-        sample_rate,
-        "FocalCodec",
-        lambda samples: audio_focalcodec.resynthesize_conditioned(samples, sample_rate, local_files_only=False),
-    )
 
 
 def _lowpass_lfe_channel(lfe: NDArray[Any], sample_rate: int) -> NDArray[Any]:
@@ -1282,11 +2040,18 @@ def _surround_codec_full_track(
     label: str,
     resynthesize_fn: Callable[..., Any],
     device: str = "cpu",
+    *,
+    preserve_hf_hz: float | None = None,
 ) -> Iterator[NDArray[Any]]:
+    eff_hf = 14000.0 if (preserve_hf_hz is None and sample_rate >= 44100) else preserve_hf_hz
+
     def _stem(part: NDArray[Any]) -> NDArray[Any]:
-        if device == "cpu":
-            return resynthesize_fn(part, sample_rate, local_files_only=False)
-        return resynthesize_fn(part, sample_rate, local_files_only=False, device=device)
+        kwargs: dict[str, Any] = {"local_files_only": False}
+        if device != "cpu":
+            kwargs["device"] = device
+        if eff_hf is not None:
+            kwargs["preserve_hf_hz"] = eff_hf
+        return resynthesize_fn(part, sample_rate, **kwargs)
 
     yield from _stream_neural_track(
         chunks,
@@ -1301,18 +2066,26 @@ def _dac_full_track(
     chunks: Iterator[NDArray[Any]],
     sample_rate: int,
     device: str = "cpu",
+    *,
+    preserve_hf_hz: float | None = None,
 ) -> Iterator[NDArray[Any]]:
     """Apply the 44.1 kHz DAC profile across mono, stereo, 5.1, or 7.1 tracks on the selected device."""
-    yield from _surround_codec_full_track(chunks, sample_rate, "DAC", audio_dac.resynthesize, device)
+    yield from _surround_codec_full_track(
+        chunks, sample_rate, "DAC", audio_dac.resynthesize, device, preserve_hf_hz=preserve_hf_hz
+    )
 
 
 def _snac_full_track(
     chunks: Iterator[NDArray[Any]],
     sample_rate: int,
     device: str = "cpu",
+    *,
+    preserve_hf_hz: float | None = None,
 ) -> Iterator[NDArray[Any]]:
     """Apply the 44.1 kHz multi-scale SNAC profile across mono, stereo, 5.1, or 7.1 tracks."""
-    yield from _surround_codec_full_track(chunks, sample_rate, "SNAC", audio_snac.resynthesize, device)
+    yield from _surround_codec_full_track(
+        chunks, sample_rate, "SNAC", audio_snac.resynthesize, device, preserve_hf_hz=preserve_hf_hz
+    )
 
 
 def _stream_neural_track(
@@ -1344,7 +2117,8 @@ def _stream_neural_track(
             eof = True
             return False
         if chunk.ndim != 2 or chunk.shape[1] not in allowed_channels:
-            raise ValueError(f"{label} processing requires mono or stereo")
+            expected = "mono, stereo, 5.1, or 7.1" if allow_surround else "mono or stereo"
+            raise ValueError(f"{label} processing requires {expected}")
         if channels is None:
             channels = int(chunk.shape[1])
         elif int(chunk.shape[1]) != channels:
@@ -1421,29 +2195,6 @@ def _stream_neural_track(
             close()
 
 
-def _collect_full_track(chunks: Iterator[NDArray[Any]], sample_rate: int, label: str) -> NDArray[Any]:
-    """Bound full-track inference and close the producer before invoking a model."""
-    import numpy as np
-
-    collected: list[NDArray[Any]] = []
-    count = 0
-    try:
-        for chunk in chunks:
-            count += len(chunk)
-            if count > _MAX_WHOLE_SECONDS * sample_rate or count * chunk.shape[1] > _MAX_WHOLE_VALUES:
-                raise ValueError(f"{label} full-track processing is limited to 30 seconds and 16000000 sample values")
-            if chunk.shape[1] not in (1, 2):
-                raise ValueError(f"{label} full-track processing requires mono or stereo")
-            collected.append(chunk)
-    finally:
-        close = getattr(chunks, "close", None)
-        if callable(close):
-            close()
-    if not collected:
-        raise ValueError(f"{label} requires nonempty audio")
-    return np.concatenate(collected, axis=0)
-
-
 def _audio_source(source: str | Path) -> Path:
     path = Path(source).expanduser()
     if not path.exists():
@@ -1492,18 +2243,31 @@ def remove_audio_metadata(
 
     The default output is ``<source_stem>_clean<source_suffix>``. A separate
     output path is required so the operation never overwrites the original file.
+    A source without AI metadata is copied byte-for-byte unless ``keep_standard`` is
+    off. Nothing is written to the output path when AI metadata survives.
     """
     source_path = _audio_source(source)
     output_path = _audio_metadata_output(source_path, output)
     detected = metadata.get_ai_metadata(source_path) if _detected_metadata is None else _detected_metadata
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    written, remaining = metadata.strip_and_verify(source_path, output_path, keep_standard=keep_standard)
+    with staged_sibling(output_path) as staged:
+        if detected or not keep_standard:
+            _, remaining = metadata.strip_and_verify(source_path, staged, keep_standard=keep_standard)
+        else:
+            shutil.copyfile(source_path, staged)
+            remaining = metadata.get_ai_metadata(staged)
+        _require_no_ai_metadata(remaining)
     return AudioMetadataResult(
         source=source_path,
-        output=written,
+        output=output_path,
         detected=detected,
         remaining=remaining,
     )
+
+
+def _require_no_ai_metadata(remaining: dict[str, str]) -> None:
+    if remaining:
+        raise RuntimeError(f"AI metadata remains in the processed audio: {sorted(remaining)}")
 
 
 def _transcode_clean_audio(source: Path, target: Path, *, stream: int = 0) -> None:
@@ -1512,6 +2276,7 @@ def _transcode_clean_audio(source: Path, target: Path, *, stream: int = 0) -> No
     target.parent.mkdir(parents=True, exist_ok=True)
     with staged_sibling(target) as staged, closing(audio_io.read_audio(source, info)) as reader:
         audio_io.write_audio(info, staged, reader)
+        _require_no_ai_metadata(metadata.get_ai_metadata(staged))
 
 
 def remove_audio_all(
@@ -1525,12 +2290,15 @@ def remove_audio_all(
     method: AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: AudioScheme = "auto",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: AudioDevice = "auto",
     keep_standard: bool = True,
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
     vendor: AudioVendor | None = None,
+    preserve_hf_hz: float | None = None,
+    low_memory: bool = False,
+    before: AudioProvenanceReport | None = None,
 ) -> AudioAllResult:
     """Remove AI metadata and optionally process compatible invisible audio watermarks.
 
@@ -1593,6 +2361,9 @@ def remove_audio_all(
         allow_positive=allow_positive,
         allow_quality_override=allow_quality_override,
         vendor=vendor,
+        preserve_hf_hz=preserve_hf_hz,
+        low_memory=low_memory,
+        before=before,
     )
     detected_metadata = dict(inv_res.before.metadata_markers)
     if not inv_res.skipped and inv_res.output is not None:
@@ -1621,7 +2392,7 @@ def remove_audio_all(
         delivered = meta_res.output
     else:
         _transcode_clean_audio(source_path, target, stream=stream)
-        remaining = metadata.get_ai_metadata(target)
+        remaining = {}
         delivered = target
     return AudioAllResult(
         source=source_path,
@@ -1644,12 +2415,13 @@ def remove_audio_batch(
     method: AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: AudioScheme = "auto",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: AudioDevice = "auto",
     keep_standard: bool = True,
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
     vendor: AudioVendor | None = None,
+    low_memory: bool = False,
 ) -> AudioBatchSummary:
     """Process every supported audio file in one directory sequentially."""
     directory_path = Path(directory).expanduser()
@@ -1715,6 +2487,7 @@ def remove_audio_batch(
                     allow_positive=allow_positive,
                     allow_quality_override=allow_quality_override,
                     vendor=vendor,
+                    low_memory=low_memory,
                 )
                 if all_res.remaining_metadata:
                     raise RuntimeError(

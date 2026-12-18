@@ -16,7 +16,7 @@ defaults. This page focuses on choosing the right command.
 | `metadata` and metadata-only `identify` | Default package |
 | `classify-source` | `remove-ai-watermarks[source-classify]` |
 | `text invisible` and `text all --invisible`, default backend | `remove-ai-watermarks[text]` |
-| Text regeneration with an explicit Apple silicon MLX checkpoint | `remove-ai-watermarks[text-mlx]` |
+| Text regeneration with Apple silicon MLX (default `wiltodelta/raiw-text-rewriter-12b-mlx-4bit`) | `remove-ai-watermarks[text-mlx]` |
 | Text regeneration with a locally installed model served by Ollama | `remove-ai-watermarks[text-api]` |
 | Visible signals in `identify` | `remove-ai-watermarks[visible]` (`pixels` is the minimal runtime) |
 | Open DWT-DCT signals in `identify` | `remove-ai-watermarks[detect]` |
@@ -30,7 +30,6 @@ defaults. This page focuses on choosing the right command.
 | `audio identify --no-invisible` | Default package plus ffmpeg and ffprobe |
 | `audio identify` and verified `audio invisible` | `remove-ai-watermarks[audio-detect]` plus ffmpeg and ffprobe |
 | Audio `--scheme silentcipher` | `audio-silentcipher`, for the experimental public SilentCipher-44k receiver |
-| Audio `--scheme silentcipher16` | `audio-silentcipher`, for the experimental terminated eight-symbol 16k pattern |
 | Audio `--scheme perth` | `audio-perth`, for pinned public Perth v1 |
 | Audio `--scheme wavmark` | `audio-wavmark`; `--scheme all` needs `audio-detect`, `audio-wavmark`, `audio-perth`, and `audio-silentcipher` |
 | `audio invisible --allow-unverified --no-verify` | `remove-ai-watermarks[audio]` plus ffmpeg and ffprobe |
@@ -60,11 +59,11 @@ remove-ai-watermarks audio batch ./tracks -o ./tracks_clean --mode all --invisib
 ```
 
 `audio identify` and `audio invisible` accept `--stream N`, the zero-based audio-track ordinal, and
-`--json`. Inspection reports metadata, a source SHA-256, stream geometry, named
+`--json`. Inspection reports `is_ai_generated` (`true` or `null`, leaving neutral non-AI C2PA transport manifests at `null`), `confidence`, `platform`, `has_ai_metadata`, `resolved_vendor`, metadata markers, a source SHA-256, stream geometry, named
 compatible decoder checks, and a suggested `recommended_recipe` when AI metadata
 or a compatible watermark signal is found. `--no-invisible` skips model inference.
-`--scheme` selects `audioseal` (default on `identify`/`invisible`), `auto` (scans every *installed* non-experimental compatible public decoder — `audioseal`, `wavmark`, and `perth` — without failing when an optional decoder extra is absent or a clip is shorter than WavMark's 1-second minimum window, leaving the overall status `unverified` only if no applicable decoder completes), `wavmark`, `perth`, `silentcipher`, `silentcipher16`, or `all` (requires all named public
-models, including both experimental SilentCipher receivers). A missing explicitly requested decoder keeps the combined result unverified.
+`--scheme` selects `auto` (the default; scans every *installed* non-experimental compatible public decoder — `audioseal`, `wavmark`, and `perth` — without failing when an optional decoder extra is absent or a clip is shorter than WavMark's 1-second minimum window, leaving the overall status `unverified` only if no applicable decoder completes), `audioseal`, `wavmark`, `perth`, `silentcipher`, or `all` (requires all named public
+models, including the experimental SilentCipher-44k receiver). A missing explicitly requested decoder keeps the combined result unverified.
 For validated 24 and 48 kHz sources, AudioSeal checks both a resampled 16 kHz
 clock and the original sample clock. Other native clocks are not added automatically. JSON detections identify the clock in `decoder_sample_rate`;
 verification requires both clocks to be negative, across channels and windows.
@@ -75,93 +74,49 @@ inputs shorter than its model window remain unverified. The same `wavmark`
 route separately checks the published OpenVoice default message at native
 samples 0 and 32000. JSON labels these readings `framing="openvoice-default"`
 and records their native `decoder_sample_rate`. Custom messages and
-shifted/resampled framing are outside this receiver. SilentCipher-44k uses
+shifted/resampled framing are outside this receiver. Perth reports complete
+all-zero windows as negative with zero confidence. SilentCipher-44k uses
 three-second windows and an experimental consistency threshold, with exhaustive
 phase search. Shorter sources stay unverified; CPU decoding can be slow.
-Its JSON `decoder_sample_rate` is 44100 even for 16 kHz input. This receiver
-does not check the 16 kHz model. The separate `silentcipher16` route checks only
-an experimental terminated eight-symbol pattern, with `decoder_sample_rate=16000`
-regardless of input rate. Readings label `framing="terminated8"`. JSON
-`payload_symbols` contains seven ternary symbols,
-not bytes. The SDK byte API and general 32-bit profile remain unqualified.
-Three-second windows and the complete 103-position phase grid are required for
-a negative. `all` includes both SilentCipher receivers. Neither negative
+Its JSON `decoder_sample_rate` is 44100 even for 16 kHz input. Neither negative
 certifies a production provider, other framing, or complete payload erasure.
 
 `audio invisible` defaults to `--method auto`, an adaptive minimal-distortion profile sequence for the
-requested scheme and pre-strip vendor metadata. AudioSeal and Perth v1 try spectral then combined processing; WavMark and both experimental SilentCipher receivers
-try neural then combined; when pre-strip C2PA/container metadata identifies ElevenLabs (`("dac", "encodec", "combined")` on mono, stereo, or tagged 5.1/7.1 when `dac` is installed, else `("encodec", "combined")`) or Google SynthID (`("dac", "combined")` on the same layouts when `dac` is installed, else `dac` alone, which fails closed), `--method auto` skips `spectral` and routes directly to neural codec resynthesis; an explicit `--vendor` cohort (`google`, `elevenlabs`, `suno`, `udio`, `openai`, `cartesia`, `meta`, `resemble`, `microsoft`) selects the same kind of vendor-matched sequence when metadata was already stripped and authorizes processing without `--allow-unverified`; when `--scheme auto` or `--scheme all` detects a specific subset of public schemes on the source, `--method auto` adapts to the lightest profile sequence covering only the positively detected schemes before falling back to `combined`. Publication requires
+requested scheme and pre-strip vendor metadata. AudioSeal and Perth v1 try spectral then combined processing; WavMark and SilentCipher-44k
+try neural then combined; when pre-strip C2PA/container metadata identifies ElevenLabs (`("dac", "encodec", "combined")` on mono, stereo, or tagged 5.1/7.1 when `dac` is installed, else `("encodec", "combined")`), Meta AI audio on the same eligible layouts, Google SynthID / Producer.ai (`("dac", "combined")` on the same layouts when `dac` is installed, else `dac` alone, which fails closed), or an AI-claiming proprietary C2PA `soft-binding` audio watermark (`com.adobe.hiermark.A`, `com.digimarc.validate.1`, `ai.trufo.pawprint.watermark`), `--method auto` skips `spectral` and routes directly to neural codec resynthesis; an explicit `--vendor` cohort (`google`, `producer`, `elevenlabs`, `suno`, `udio`, `openai`, `cartesia`, `meta`, `resemble`, `microsoft`, `mirelo`, `inworld`, `bytedance`, `amazon`, `xai`, `alibaba`, `minimax`) selects the same kind of vendor-matched sequence when metadata was already stripped and authorizes processing without `--allow-unverified`; when `--scheme auto` or `--scheme all` detects a specific subset of public schemes on the source, `--method auto` adapts to the lightest profile sequence covering only the positively detected schemes before falling back to `combined`. Publication requires
 a positive compatible source check and proceeds only after the
 saved output is negative in whole-clip and window checks. A resistant or
 incompletely checked candidate raises an error and preserves an existing output.
 No targeted source signal exits 2 without writing. Hard failures exit 1.
 
-Use `--allow-unverified` (for example with `--method dac` on proprietary audio marks or alongside `--no-verify`) to process without a local source-positive decoder match while still enforcing the saved-file SNR, RMS, and 1-second active-window integrity gate. Use `--allow-positive` only when you explicitly want to retain an output that still tests positive on the final attempt (exits 1), and `--allow-quality-override` only when you explicitly want to bypass the audio integrity gate. `--force` remains an alias enabling `--allow-unverified`, `--allow-positive`, and `--allow-quality-override` on the final attempt. Unverified processing exits 0 with
+Use `--allow-unverified` (for example with `--method dac` on proprietary audio marks or alongside `--no-verify`) to process without a local source-positive decoder match while still enforcing the saved-file SNR, RMS, and 1-second active-window integrity gate. `--force` additionally overrides final decoder and quality checks on the last attempt. Unverified processing exits 0 with
 `verified_removed: null`; this is not a removal certificate. `--verify` is the
 default. The default output is `SOURCE_processed.wav`; `-o` / `--output`
-accepts `.wav`, `.flac`, `.mp3` (`libmp3lame` 256 kbps CBR with Xing header), `.m4a` (`aac` 192 kbps with faststart), `.ogg`, or `.opus` (`libopus` 192 kbps). Encoding discards AI metadata and preserves native sample
+accepts `.wav`, `.flac`, `.mp3` (`libmp3lame` 256 kbps CBR with Xing header), `.m4a` (`aac` 192 kbps with faststart), `.ogg`, `.oga`, `.opus` (`libopus` 192 kbps), `.aac` (`aac` 192 kbps ADTS), or `.mka` (`flac` in Matroska). Encoding discards AI metadata and preserves native sample
 rate and channels (Opus internally codes on its RFC 7845 48 kHz grid and resamples back to the source clock during fidelity measurement). Reports measure fidelity (including `worst_window_rms_ratio` across 1-second active windows and stereo `max_side_mid_drift_db`) and run decoder verification on
 the actual saved file, so lossy recompression relapses and mid-track dropouts are caught before publication. The filter changes audible content and can fail on tonal inputs.
 See [audio coverage](audio-video-removal.md) for tested families and limits.
 
 `audio metadata` inspects (`--check`, default) or strips (`--remove`) AI creation tags and C2PA manifests on standalone audio files without altering PCM/compressed audio frames via stream-copy remuxing (`-o` / `--output` defaults to `<source>_clean<ext>`; `--keep-standard/--remove-all` controls non-AI tags; `--json` emits JSON).
 
-`audio all` provides the predictable single-file product contract (`<source>_clean<ext>` by default): it always strips verified AI metadata (`--keep-standard/--remove-all`) and, when `--invisible` is passed (`--no-invisible` is the default), runs compatible waveform watermark removal (`--scheme auto` by default, plus `--method`, `--bandwidth`, `--vocoder-device`, `--vendor`, `--allow-unverified`, `--allow-positive`, `--allow-quality-override`, `--force`, `--verify/--no-verify`, `--stream`, `--json`). An explicit `--vendor` cohort implies the waveform stage even without `--invisible`. When `--invisible` finds no positive compatible watermark (and neither `--allow-unverified` nor `--force` is set) and the source carries no AI metadata, `audio all` copies the source file byte-for-byte rather than re-muxing container headers unnecessarily.
+`audio all` provides the predictable single-file product contract (`<source>_clean<ext>` by default). Input without AI metadata that needs no waveform processing or format change is copied byte for byte with `--keep-standard`. Otherwise it always strips verified AI metadata (`--keep-standard/--remove-all`) and, when `--invisible` is passed (`--no-invisible` is the default), runs compatible waveform watermark removal (`--scheme auto` by default, plus `--method`, `--vocoder-device`, `--vendor`, `--allow-unverified`, `--force`, `--verify/--no-verify`, `--low-memory`, `--stream`, `--json`). An explicit `--vendor` cohort implies the waveform stage even without `--invisible`. When `--invisible` finds no positive compatible watermark (and neither `--allow-unverified` nor `--force` is set) and the source carries no AI metadata, `audio all` copies the source file byte-for-byte rather than re-muxing container headers unnecessarily.
 
-`audio batch` processes every supported audio file in a top-level directory (`-o` / `--output-dir` defaults to `<dir>_clean`, `--mode [all|metadata]` defaults to `all`, with `--invisible/--no-invisible`, `--scheme`, `--method`, `--bandwidth`, `--vocoder-device`, `--vendor`, `--allow-unverified`, `--allow-positive`, `--allow-quality-override`, `--force`, `--verify/--no-verify`, `--keep-standard/--remove-all`, and `--json`).
+`audio batch` processes every supported audio file in a top-level directory (`-o` / `--output-dir` defaults to `<dir>_clean`, `--mode [all|metadata]` defaults to `all`, with `--invisible/--no-invisible`, `--scheme`, `--method`, `--vocoder-device`, `--vendor`, `--allow-unverified`, `--force`, `--verify/--no-verify`, `--low-memory`, `--keep-standard/--remove-all`, and `--json`). Pass `--low-memory` on `audio invisible`, `audio all`, or `audio batch` to evict cached neural codec and detector weights from RAM/VRAM immediately after each call or file.
 
 `--method spectral` fixes the spectral profile. `--method encodec` selects
-optional neural resynthesis. `--bandwidth` accepts
-`6`, `12`, or `24` kbps and defaults to `24`; it applies only to EnCodec.
-`--vocoder-device` (`cpu` default, `mps`, or `cuda`) applies to EnCodec,
-`combined`, BigVGAN, and DAC; spectral, Mimi, and FocalCodec require `cpu`.
-Lower bandwidth can change speech timbre or music substantially. On 2-channel stereo tracks, EnCodec resynthesizes in Mid/Side (`M/S`) space rather than independent L/R passes so stereo phantom-center phase coherence is preserved, while retaining native channels, rate, and sample-frame count using bounded context.
+optional neural resynthesis at 24 kbps.
+`--vocoder-device` (`auto` default, `cpu`, `mps`, or `cuda`) applies to EnCodec,
+`combined`, DAC, and SNAC; `spectral` requires `cpu`.
+Neural resynthesis can change speech timbre or music. On 2-channel stereo tracks, EnCodec resynthesizes in Mid/Side (`M/S`) space rather than independent L/R passes so stereo phantom-center phase coherence is preserved, while retaining native channels, rate, and sample-frame count using bounded context.
 It has the same source-positive and saved-output verification gate, and can
 fail even when a whole-clip reading is negative but a window remains positive.
 `--method combined` applies the spectral filter followed by that neural codec.
-It uses the same optional extra and bandwidth choices. Automatic neural
+It uses the same optional extra. Automatic neural
 fallback also needs `audio-codec`; if unavailable, output remains unpublished.
-`--method bigvgan` explicitly selects the experimental pinned mel-vocoder
-(`audio-vocoder` extra). It processes one complete mono/stereo track, limited
-to 30 seconds and 16 million sample values, without chunking, normalization,
-or added output clipping. Stereo uses raw mid/side reconstruction. Select
-`--vocoder-device cpu` (default), `mps`, or `cuda`; no automatic device fallback
-is performed. CUDA and short-signal perceptual quality remain unqualified.
-The method is never selected by `auto`, ignores EnCodec bandwidth, and retains
-the same local decoder gates. Those gates do not verify Google SynthID.
-BigVGAN WAV serialization is deterministic and omits the encoder tag and RF64
-reserve padding. Exact-file provider verdicts can be reused only when the
-complete output hash and verification surface match; PCM equality alone is
-insufficient. FLAC output is separately encoded and needs its own qualification.
-`--method mimi` selects the separate experimental CPU FP32 Mimi codec using
-its fixed default 32 quantizers (`audio-codec` extra). It uses the same bounded
-full-track mono/stereo collector, raw mid/side stereo, native sample grid and
-bitexact WAV writer. Its internal 24 kHz grid limits representable bandwidth;
-retaining the source rate is not preservation of its highest frequencies.
-EnCodec bandwidth and a non-CPU vocoder device do not apply. `auto` never
-selects Mimi. Local Perth experiments removed the signal on independent speech
-generations, but one short generation failed the frozen relative voice guard.
-Native-provider candidates remain unverified.
-`--method focalcodec` selects the separate experimental CPU FP32 continuous
-6-layer WavLM feature-to-Vocos resynthesizer (`audio-codec` extra, pinned to
-`lucadellalib/focalcodec_50hz@d6d6d9524e52155c85193c2c3b8da1cf8842f019` and
-upstream `v0.0.1` `cad8bf81d70875f756770449c34909d8b0951642`). It runs
-single-pass resynthesis up to 30 seconds and raised-cosine overlap-window
-streaming on longer mono/stereo audio (`> 30 s`), preserving raw mid/side stereo, exact native
-sample grid, symmetric `(40, 40)` WavLM receptive-field context, smooth
-source-activity pause conditioning (`-42 dBFS` active speech / `-50 dBFS` quiet
-intervals), and bitexact WAV writer. Its internal 16 kHz grid limits representable
-bandwidth to 8 kHz. EnCodec bandwidth and a non-CPU vocoder device do not apply,
-and `auto` never selects FocalCodec. On native speech, conditioned FocalCodec
-passed complete paired WAV, PCM MOV, and AAC 192 kbps MP4 checks across `LONG03`,
-`LONG04`, and an untouched held-out `LONG05` generation while preserving atypical
-lexical phrasing where Mimi regularized a word. None of BigVGAN, Mimi,
-FocalCodec, or DAC supplies a SynthID decoder or guarantees words, voice, music,
-or ambience fidelity on a new input.
-`--method dac` selects the separate experimental FP32 44.1 kHz 3-codebook
+`--method dac` selects the FP32 44.1 kHz 3-codebook
 Descript Audio Codec (`audio-codec` extra, pinned to
 `descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4`, MIT weights in
-`licenses/dac/NOTICE.txt`). It accepts mono, stereo, and tagged 5.1/7.1 layouts,
+`licenses/dac/NOTICE.txt`, defaulting `preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks). It accepts mono, stereo, and tagged 5.1/7.1 layouts,
 and runs single-pass resynthesis up to 30 seconds
 and raised-cosine overlap-window streaming on longer audio (`> 30 s`),
 with raw mid/side stereo, stem RMS preservation, exact
@@ -169,14 +124,14 @@ rational half-open clock (`44.1 kHz` internal grid, preserving up to `22.05 kHz`
 bandwidth), and bitexact WAV writer. EnCodec bandwidth does not apply;
 `--vocoder-device` accepts `cpu` (default), `mps`, or `cuda`. `auto` selects DAC only when pre-strip metadata identifies
 ElevenLabs (falling back to `encodec` / `combined` if DAC is absent or the
-layout is unsupported) or Google SynthID (failing closed rather than falling back to
+layout is unsupported) or Google SynthID / Producer.ai (failing closed rather than falling back to
 `encodec` if DAC is absent or the layout is unsupported), or when `--vendor` names a cohort.
-`--method snac` selects the separate experimental FP32 44.1 kHz 3-codebook
+`--method snac` selects the FP32 44.1 kHz 3-codebook
 Multi-Scale Neural Audio Codec (`audio-codec` extra, pinned to
 `hubertsiuzdak/snac_44khz@873ebef9718b89660340c6f55a2b515e98cfa1d9`, MIT weights in
-`licenses/snac/NOTICE.txt`), accepting mono, raw mid/side stereo, and tagged 5.1/7.1
+`licenses/snac/NOTICE.txt`, defaulting `preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks), accepting mono, raw mid/side stereo, and tagged 5.1/7.1
 layouts with single-pass resynthesis up to 30 seconds and overlap-window streaming
-on longer tracks across `--vocoder-device [cpu|mps|cuda]`; `auto` excludes `snac`.
+on longer tracks across `--vocoder-device [auto|cpu|mps|cuda]`; `auto` excludes `snac`.
 Long audio tracks (`> 30 s`) are verified across
 bounded `<= 30 s` whole-clip segments in addition to sliding windows, missing
 requested decoders emit actionable install hints, and JSON output includes
@@ -188,17 +143,17 @@ watermark removal or erasure of every residual message bit.
 
 ```bash
 remove-ai-watermarks video audio input.mp4 -o processed.mkv --stream 0 --json
-remove-ai-watermarks video audio input.mp4 -o processed.mp4 --all-streams --scheme auto --json
+remove-ai-watermarks video audio input.mp4 -o processed.mp4 --scheme auto --json
 ```
 
-This command processes one selected audio track (`--stream N`, default `0`) or every watermarked audio track (`--all-streams`, optionally restricted to repeatable zero-based ordinals via `--target-stream N`) while copying encoded video and subtitle streams.
-It accepts `--allow-unverified`, `--allow-positive`, `--allow-quality-override`, `--force`, `--verify/--no-verify`, `--stream`, `--all-streams`, `--target-stream`, `--scheme`, `--json`, and
+This command inspects and cleans every watermarked audio track by default (or restricts processing to one or more zero-based ordinals via repeatable `--stream N`) while copying encoded video and subtitle streams.
+It accepts `--allow-unverified`, `--force`, `--verify/--no-verify`, `--stream`, `--scheme`, `--json`, and
 `-o` / `--output` with the same verification and exit policy as `audio invisible`.
-It also accepts `--method`, `--bandwidth`, `--vocoder-device`, and `--vendor` with the same audio backend rules.
-When `--all-streams` is passed, every audio track in the container is inspected sequentially; unmarked tracks are stream-copied unchanged while each positively detected track is cleaned and verified in the final mux.
-The default output is `SOURCE_audio_processed.mkv`. MKV and MOV store the selected audio as uncompressed float PCM and can substantially
-increase file size. An explicit `.mp4` output encodes only the selected track as
-lossy AAC with a target bitrate of 192 kbps. Final verification and fidelity
+It also accepts `--method`, `--vocoder-device`, and `--vendor` with the same audio backend rules.
+When `--stream` is omitted (or repeated), every targeted audio track in the container is inspected sequentially; unmarked tracks are stream-copied unchanged while each positively detected track is cleaned and verified in the final mux.
+The default output is `SOURCE_audio_processed.mkv`. MKV, MOV, and AVI store the selected audio as uncompressed float PCM and can substantially
+increase file size. Explicit `.mp4`, `.m4v`, and `.flv` outputs encode only the selected track as
+lossy AAC with a target bitrate of 192 kbps, while `.webm` encodes Opus at 192 kbps. Final verification and fidelity
 measurements use the delivered decoded audio, including AAC priming and tail trimming.
 Source formats and other stream codecs must be compatible with that container.
 
@@ -376,17 +331,16 @@ remove-ai-watermarks erase image.png \
   -o clean.png
 ```
 
-`erase` accepts `cv2` (the default for images), `migan`, `lama`, and `auto`, which
-selects the best installed backend. The corresponding optional extra must be
+`erase` accepts `auto` (the default), which selects the best installed backend
+(LaMa, then MI-GAN, then `cv2`), and an explicit `cv2`, `migan`, or `lama`. The corresponding optional extra must be
 installed for a learned backend. A video input is routed to `video erase`, where
 `--track` tracks moving user-specified boxes across frames via pyramidal Lucas-Kanade
 flow and Sobel/NCC template refinement.
 
-Two more knobs tune the fill. `--dilate N` (default 3) grows every box by `N`
+`--dilate N` (default 3) grows every box by `N`
 pixels before inpainting, which helps when a mark has a soft edge or a drop
 shadow just outside the box you measured; it applies to every backend because it
-shapes the mask. `--inpaint-method telea|ns` selects the classical algorithm and
-only affects the `cv2` backend. Like `visible`, `erase` strips AI metadata from
+shapes the mask. Like `visible`, `erase` defaults to `--backend auto` and strips AI metadata from
 the output by default; pass `--keep-metadata` to retain it. The ICC colour profile
 and the EXIF orientation tag survive either way.
 
@@ -407,12 +361,13 @@ remove-ai-watermarks metadata image.png --remove -o clean.png
 The same metadata commands accept supported audio containers. With ffprobe
 available, exact native Suno and Suno Studio creation comments are reported as
 `audio_generator`; ffmpeg is required for stream-copy removal outside ISOBMFF.
-The ffmpeg route drops all container tags and chapters, including ordinary
-ones; ISOBMFF uses targeted patches. This unsigned declaration is separate
+The ffmpeg route keeps ordinary tags (title, artist, and similar) and chapters
+with `--keep-standard`; ISOBMFF uses targeted patches. This unsigned declaration is separate
 from C2PA, fingerprints, and waveform
 watermarks. A quiet metadata report does not verify the audio samples.
 
-When `-o` is omitted, removal overwrites the source. Standard metadata is kept
+When `-o` is omitted, removal overwrites the source. If a marker survives, nothing
+is written and the source is left unchanged. Standard metadata is kept
 unless you pass `--remove-all`; that includes the display tags -- the ICC colour
 profile and the EXIF orientation -- which also survive every pixel-command
 re-encode (`all`, `visible`, `invisible`, `erase`), because colour and geometry
@@ -442,6 +397,7 @@ Inspect every locally supported video signal:
 ```bash
 remove-ai-watermarks video identify input.mp4
 remove-ai-watermarks video identify input.mp4 --audio --audio-scheme auto
+remove-ai-watermarks video identify input.mp4 --invisible --invisible-scheme auto
 remove-ai-watermarks video identify input.mp4 --json
 remove-ai-watermarks video identify input.mp4 --no-visible
 ```
@@ -449,10 +405,16 @@ remove-ai-watermarks video identify input.mp4 --no-visible
 The default scans the complete clip for stable registered visible marks and
 inspects supported metadata. Pass `--audio` (`--no-audio` is the default) with
 `--audio-scheme` (default `auto`) to also inspect every audio stream in the
-container with compatible public decoders and include `audio_streams` plus a
-suggested `recommended_recipe` when signals are detected. A result with no signals is reported as unknown,
-not clean, because proprietary pixel watermarks have no public local decoder.
-`--no-visible` performs metadata-only inspection (or metadata + audio when `--audio` is set).
+container with compatible public decoders, or `--invisible` (`--no-invisible` is
+the default) with `--invisible-scheme` (`auto`, `videoseal`, `pixelseal`, or
+`chunkyseal`) to inspect video frames for blind public-model watermarks and
+include `invisible_detections` (`remove-ai-watermarks[video-detect]`) plus a
+suggested `recommended_recipe` when signals are detected. The text report
+displays the status under `Public frame watermark checks` or shows `not checked`
+when disabled. Proprietary frame watermarks such as Seedance, Meta Content Seal,
+and SynthID remain unverified locally, including when a public decoder returns
+`not_detected`. An overall verdict of `unknown` means the enabled local checks
+found no supported signals. Use `--no-visible` to skip the visible-mark scan.
 The text report lists invisible watermark hints; JSON exposes them as
 `invisible_watermark_hints`. These name C2PA-declared watermark schemes,
 supported SynthID metadata, or Amazon Nova Reel from Bedrock video provenance.
@@ -475,21 +437,23 @@ Invisible regeneration is deliberately opt-in:
 
 ```bash
 remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible
-remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --keep-fps --audio-invisible
+remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --audio-invisible
 ```
 
-That option is supported only for MP4, MOV, and M4V. It is lossy and uses the
-same default SynthID profile as `video invisible` (including default motion-compensated `--temporal-stabilize` / `--no-temporal-stabilize` and optional `--keep-fps` to preserve native source frame rate). Pass `--audio-invisible` (`--no-audio-invisible` is the default) alongside `--audio-scheme` (default `auto`), `--audio-method` (default `auto`), repeatable `--audio-stream N` (to restrict inspection/processing to specific zero-based audio tracks), and optional `--audio-allow-unverified` (`--audio-allow-positive`, `--audio-allow-quality-override`, or alias `--audio-force`) to also inspect and clean compatible watermarked audio tracks in the same atomic pipeline, yielding 4-layer audiovisual cleaning (metadata + visible marks + video pixels + audio tracks). Silent videos skip `scipy` audio-extra requirements even when `--audio-invisible` is set. To select the experimental
-Seedance recipe for an owned MP4:
+That option is supported across all seven video containers (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`). It is lossy and uses the
+same default SynthID profile as `video invisible` (preserving native resolution, native frame rate, and exact per-frame VFR/non-zero-start timestamps with motion-compensated optical-flow stabilization by default, supporting `--encoder [software|auto|videotoolbox|nvenc]` on `video visible`, `video invisible`, `video all`, and `video batch`, and supporting `--low-memory` on `video invisible`, `video all`, and `video batch` to evict cached neural models and empty GPU/MPS allocator caches between stages and files). When `--invisible` is enabled on `video all` or `video batch` (and on `video invisible`), `--audio-invisible` is enabled automatically by default (pass `--no-audio-invisible` to keep source audio copied unchanged, or pass `--audio-invisible` without `--invisible` to clean audio without regenerating video frames), alongside `--audio-scheme` (default `auto`), `--audio-method` (default `auto`), repeatable `--audio-stream N` (to restrict inspection/processing to specific zero-based audio tracks), and optional `--audio-allow-unverified` (or `--audio-force`), yielding 4-layer audiovisual cleaning (metadata + visible marks + video pixels + audio tracks). Silent videos skip `scipy` audio-extra requirements, and SynthID video runs auto-route `--audio-vendor auto` to 44.1 kHz Google DAC resynthesis. To select the Seedance recipe:
 
 ```bash
-remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --profile seedance-experimental
-remove-ai-watermarks video batch ./videos --invisible --profile seedance-experimental
+remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --profile seedance
+remove-ai-watermarks video batch ./videos --invisible --profile seedance
 ```
 
 The complete pipeline runs supported visible-mark removal before this pixel
-stage. Unsupported visible overlays still require separate preparation.
-`--profile seedance-experimental` requires `--invisible` in all/batch mode.
+stage. For portrait exports with verified CapCut C2PA and the recurring
+standalone `Ai` sparkle, `--invisible --profile auto` removes the visible glyph
+and selects the Seedance family. Unsupported visible overlays still require
+separate preparation.
+`--profile seedance` requires `--invisible` in all/batch mode.
 The batch keeps one VAE runtime across files and reports unsupported containers
 as per-file failures.
 
@@ -550,12 +514,15 @@ and explicit Saurashtra conjuncts. The cleaner also
 preserves isolated `U+200B` between Thai word characters or within recognized
 inline and fenced code, contextual `U+00AD` discretionary hyphens within words,
 paired `U+2060` word joiners around multiplication or division signs between
-decimal digits, and `U+034F` combining grapheme joiners that block canonical
+decimal digits, a single `U+2060` right after a hyphen between letters or
+digits, and `U+034F` combining grapheme joiners that block canonical
 mark reordering. The complete Windows AI watermark sequence is removed before
 classifying its neighbors. Recognized binary and StegCloak streams take
 precedence over the contextual rules for `U+200B`, `U+00AD` and `U+2060`.
-File I/O retains LF, CRLF and CR line endings.
-The cleaner preserves ordinary non-breaking spaces (`U+00A0`) in prose.
+File I/O retains LF, CRLF and CR line endings. `text invisible` also preserves a
+leading UTF-8 byte order mark.
+The cleaner preserves ordinary non-breaking spaces (`U+00A0`), leading em,
+en and ideographic indentation, and ideographic spaces next to East Asian text.
 Single selectors in registered standardized and ideographic variation pairs
 also retain their glyph selection.
 
@@ -579,9 +546,11 @@ remove-ai-watermarks text all article.md -o article_clean.md --invisible --seed 
 ```
 
 Apple silicon callers can install `remove-ai-watermarks[text-mlx]` and select
-`--rewriter-backend mlx --rewriter-model /path/to/local-mlx-checkpoint` with either
+`--rewriter-backend mlx` (defaulting to `wiltodelta/raiw-text-rewriter-12b-mlx-4bit`,
+or pass `--rewriter-model /path/to/local-mlx-checkpoint` to override) with either
 `text invisible` or `text all --invisible`. The default backend remains
-`transformers`; `--rewriter-model` also accepts a Hugging Face model ID. MLX uses
+`transformers` (default model `wiltodelta/raiw-text-rewriter-12b`, `bfloat16`);
+`--rewriter-model` also accepts any Hugging Face model ID. MLX uses
 the same fact/placeholder guards and requires an explicit clean generation stop.
 Its availability does not certify a model's semantic fidelity or watermark removal.
 
@@ -598,13 +567,82 @@ array and checks the assembled document's facts before writing. It uses one
 request and accepts only an HTTP loopback address. Set `--ollama-url` for a
 different loopback port. The server must support structured array output and
 serve the named model. The same options work with `text all --invisible`.
+Set `--ollama-timeout` to a positive number of seconds for each request
+on slower local models or longer documents. The default is 185 seconds.
 `--allow-partial` permits unchanged prose slots from a valid Ollama response.
 A malformed response or failed document fact check aborts before writing.
 
+To use an explicit OpenAI-compatible Chat Completions API endpoint (such as
+OpenRouter) with LLM-backed semantic verification and one targeted repair pass,
+install `remove-ai-watermarks[text-api]` and select `--rewriter-backend api`:
+
+```bash
+remove-ai-watermarks text invisible article.md -o article_clean.md \
+  --rewriter-backend api \
+  --api-url https://openrouter.ai/api/v1 \
+  --api-key-env OPENROUTER_API_KEY \
+  --rewriter-model deepseek/deepseek-v4.1-flash-1017 \
+  --verifier-model qwen/qwen4-max
+```
+
+Both `--api-url` and `--rewriter-model` are required when `--rewriter-backend api`
+is selected. `--api-key-env` names the environment variable holding the bearer
+token (never passed on the command line or logged). `--verifier-model` selects
+the model used for strict JSON-schema factual-fidelity verification (defaulting
+to `--rewriter-model`; pass a different model for cross-model verification).
+`--api-timeout` sets the per-request timeout in seconds (default: 90). The same
+options work with `text all --invisible`. If the verifier rejects the first
+draft, its critique is sent to the rewriter for one targeted repair pass; a
+second rejection aborts before writing.
+
+With Ollama, `--rewrite-spans` sends each unlocked prose span as a single
+slot. The model can split or combine sentences within the span. The
+document fact check and exact protection of locked spans still apply.
+The Ollama adapter preserves leading bold Markdown step labels and their
+spacing when it rewrites the text that follows them.
+Use the flag with `text invisible` or `text all --invisible`. It is
+compatible with `--strict-residual` for the initial request. With both flags,
+the response must keep the sentence count in each source span. The CLI restores
+the source separators and applies strict sentence repair and review.
+Use `--rewrite-spans` alone for drafts that split or combine sentences.
+
 With the Ollama backend, `--strict-residual` enables an optional second
-request for sentences that remain verbatim after the first draft or a
-local restoration. The edits must pass sentence and whole-document fact checks.
-A failed second pass leaves the destination intact. Use this option without
+request for sentences that reuse any unlocked source sentence or fail an
+individual fact check.
+This includes an entirely unchanged draft and errors that the whole-document
+check misses, such as quantities exchanged between sentences. The retry can
+also include sentences containing names recognized only in document context.
+A copy prefixed with a model response label such as `Original:` still triggers
+the retry.
+The edits must pass sentence and whole-document fact checks.
+The CLI can restore supported data-priority and accuracy wording or a matched
+qualifier about availability, safety rules, or an announcement channel in the
+first draft and skip the retry. Matched mounting conditions, monitoring cues,
+direction recommendations, and record-handling claims can also be repaired on
+that path.
+The same repair path preserves explicit tactile checks and distinguishes
+accuracy from precision for matched instrument checks.
+It also preserves matched claims about color variegation, scientific accuracy,
+photographing a specimen under stated lighting conditions, and the stated
+method of adjusting a lens during fitting.
+Matched engineering and safety clauses can retain an explicit focus on
+the practice's significance and on historical accuracy.
+The strict mode can restore an omitted leading bold step label and retain a
+matched example qualifier about using a level.
+Adding only double quotation marks or introducing a terminal ellipsis
+triggers refinement.
+The same literal repairs apply to the second response before considering
+a local recast. A copied or still vetoed sentence can be recast locally
+when it matches a supported tracking assurance, required two-setting test,
+negative conditional, unquoted English contraction, unquoted incident
+description with an explicit frequency, unquoted comparison or lifting phrase with explicit timing,
+unquoted assurance that a battery is charged, or an unquoted description of
+a role in a relationship. Selected unquoted statements about crucial timing
+and a required action, or two benefits with different verbs, can also be recast.
+Other bounded forms cover preparation conditions, unobstructed terrain, and
+help offered to reduce costs. A supported statement about an imminent action
+and a required comparison can move the connective while retaining both clauses.
+An unresolved second pass leaves the destination intact. Use this option without
 `--allow-partial` with either `text invisible` or `text all --invisible`.
 
 ```bash
@@ -663,7 +701,7 @@ published only after the complete copy succeeds.
 
 For MKV and WebM, the inspector reads the native TC260
 `Segment.Tags.Tag.SimpleTag` entry. Removal uses ffmpeg stream copying to
-discard container tags and chapters without transcoding the streams.
+discard every tag except ordinary ones without transcoding the streams.
 AVI uses the normative `LIST/INFO/AIGC` chunk, while FLV uses the
 `script.onMetaData.AIGC` AMF0 string. Their bounded readers skip media payloads,
 and removal also uses ffmpeg stream copying.
@@ -705,9 +743,7 @@ chat model to ignore the verifier and reason about raw pixels: that is ordinary
 Gemini reasoning, not a second oracle check.
 
 The default output is `<source>_clean` in the same container. The
-source is never overwritten. Use `--noise-std`, `--long-side`, `--fps`,
-`--keep-fps` (preserve native source frame rate rather than resampling to 12 fps),
-`--temporal-stabilize` / `--no-temporal-stabilize` (default enabled: optical-flow motion-compensated temporal blending to suppress VAE inter-frame flicker),
+source is never overwritten. By default, 2D `synthid` preserves native resolution and native source frame rate, upscaling cleanly from its internal 512p VAE guide with CIE Lab low-frequency color anchoring and motion-compensated optical-flow stabilization. Use `--noise-std`, optional `--fps` (to cap the output frame rate),
 `--batch-size`, `--seed`, and `--device` to control the regeneration. The
 default noise level is `0.15`. It cleared both carriers in the 2026-07-29
 short-clip calibration and the complete public eight-second Veo carrier in the
@@ -716,91 +752,107 @@ calibration certifies the shipped operating point; the paired check above is an
 optional runtime audit, not a separate result state.
 
 On completion the command reports that video pixels were regenerated with the
-calibrated profile, not that this file received a fresh negative verdict. It
-separately prints `Audio watermark: UNVERIFIED` because source audio is copied
-unchanged when present. `video all` uses the same wording unless
-`--audio-invisible` is enabled, in which case it prints `ABSENT` when the source
-has no audio stream, `NOT DETECTED` naming the public decoders run (while noting
-that proprietary audio marks such as SynthID are not checked locally), or
-`UNVERIFIED` when forced on a public-decoder-negative track (or when any track
-remains unverified).
+calibrated profile, not that this file received a fresh negative verdict. By default on SynthID video runs (`video invisible`, `video all --invisible`, `video batch --invisible`) when `[video,diffusion]` is installed, it also scrubs present audio tracks with 44.1 kHz DAC and prints the audio disposition (`ABSENT` when the source has no audio stream, `processed audio stream(s) ...` with `UNVERIFIED` for proprietary SynthID or `NOT_DETECTED` when public decoders verified removal, or `source audio copied unchanged if present` when `--no-audio-invisible` is passed or on clean non-Google Seedance tracks). Under `--profile auto`, the inferred Google audio pass needs Google evidence: SynthID metadata or a visible Veo mark. When no metadata, visible mark, `--profile`, or (on `all`/`batch`) `--vendor`/`--force` names the model, invisible layers stay unchanged: `video all --invisible` removes only metadata and visible marks, and `video invisible` writes nothing and exits 2. If the vendor is inferred and there are several audio tracks, none is processed for that reason alone; select them with `--audio-stream`. `--no-audio-invisible` wins over `--audio-vendor`.
 
-For owned audiovisual clips carrying proprietary audio marks without a local
-public decoder (such as short Google Veo/Gemini clips with SynthID audio), opt in
-explicitly to both visual regeneration and the experimental 3-codebook DAC pass:
+For owned audiovisual clips carrying Google Veo/Gemini SynthID on both video frames and audio, `video invisible` and `video all --invisible` run both visual regeneration and the 44.1 kHz 3-codebook DAC audio pass automatically:
 
 ```bash
-remove-ai-watermarks video all veo.mp4 -o veo_clean.mp4 --invisible --profile auto --audio-invisible --audio-method dac --audio-allow-unverified
+remove-ai-watermarks video all veo.mp4 -o veo_clean.mp4 --invisible
+remove-ai-watermarks video invisible veo.mp4 -o veo_clean.mp4
 ```
 
 Prefer `--audio-allow-unverified` over `--audio-force` when processing a
 public-decoder-negative track: `--audio-allow-unverified` keeps the saved-file
 SNR, RMS, and 1-second active-window integrity gate active, whereas
-`--audio-force` also enables `--audio-allow-positive` and
-`--audio-allow-quality-override`. When provenance metadata was already stripped
-and you know the AI generator cohort (`google`, `elevenlabs`, `suno`, `udio`,
-`openai`, `cartesia`, `meta`, `resemble`, `microsoft`), pass `--audio-vendor` on
+`--audio-force` also overrides final decoder and quality checks. When provenance metadata was already stripped
+and you know the AI generator cohort (`google`, `producer`, `elevenlabs`, `suno`, `udio`,
+`openai`, `cartesia`, `meta`, `resemble`, `microsoft`, `mirelo`, `inworld`, `bytedance`, `amazon`, `xai`, `alibaba`, `minimax`), pass `--audio-vendor` on
 `video all` or `video batch` (or `--vendor` on `audio invisible`, `audio all`,
-`audio batch`, `video audio`, and multimodal `all`) to select `dac` and run the
-audio scrub without needing `--audio-allow-unverified`. Current `dac`
-provider-oracle evidence covers short single-pass clips (`<= 10 s`);
+`audio batch`, `video audio`, and multimodal `all`) to select that cohort's
+profile and run the audio scrub without needing `--audio-allow-unverified`.
+Most cohorts prefer `dac` when available, including `meta` when a local
+decoder detects a watermark. The `xai` and `mirelo` cohorts try `spectral`
+first. `dac`
+provider-oracle evidence covers both short single-pass clips and multi-minute songs (`<= 30 s` single-pass, `> 30 s` hop-aligned C1 crossfaded chunks);
 `focalcodec` failed on a held-out 10 s native Gemini audio output.
 
-## Apply the experimental Seedance profile
+For a video that already has its metadata stripped, `--audio-vendor meta`
+selects the Meta audio route when you know that Meta generated the track.
+To apply only the DAC audio pass to an already processed video, use
+`video audio --method dac --force --no-verify`. This preserves the encoded
+video stream and reports the audio as unverified by local decoders.
+
+## Apply the Seedance profile
 
 ```bash
-remove-ai-watermarks video invisible input.mp4 -o clean.mp4 --profile seedance-experimental
+remove-ai-watermarks video invisible input.mp4 -o clean.mp4 --profile seedance
 ```
 
-The fixed recipe accepts owned SDR 8-bit MP4 files with even dimensions. It
-preserves native geometry, frame timestamps, terminal video duration, and source
-audio. `--quality delivery` (default) produces H.264 High CRF18;
-`--quality master` retains the larger lossless-coded YUV420p intermediate.
-`--device` supports the same devices as SynthID. The SynthID tuning options
-(`--noise-std`, `--long-side`, `--fps`, `--batch-size`, `--seed`) must retain
+The fixed recipe accepts owned SDR 8-bit and **10-bit HEVC/HDR** video files
+across all 7 supported containers (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`,
+`.avi`, `.flv`) with even dimensions, preserving native bit depth (`yuv420p10le`), color tags
+(`color_primaries`, `color_trc`, `colorspace`, `color_range`), geometry, frame
+timestamps, terminal video duration, and source audio. `--quality delivery`
+(default) writes H.264 High CRF18 for 8-bit or HEVC (`libx265`, `hvc1`) CRF18
+for 10-bit; `--quality master` retains lossless output. `--device` supports the same
+devices as SynthID. The SynthID tuning options
+(`--noise-std`, `--fps`, `--batch-size`, `--seed`) must retain
 their defaults when Seedance is selected. `--quality master` is rejected for
-SynthID. The default profile remains `synthid`.
+SynthID. The default profile is `auto`, which routes ByteDance/Seedance clips
+to the Seedance pipeline automatically and SynthID/other clips to the SynthID
+pipeline (or Wan 2.1 on eligible BF16 CUDA hosts). A BytePlus export
+declaring the Dreamina Seedance 2.5 model can enter the automatic pixel route
+from its source metadata. The automatic 2D Meta video route uses an adaptive
+guide, and Meta AI audio provenance can select DAC resynthesis.
+[Provider checks](non-synthid-video.md#native-meta-and-bytedance-video-checks)
+cover specific saved files.
 
-This experimental transform reproduced the matched-control CapCut outcome
+This transform reproduced the matched-control CapCut outcome
 recorded in [the study](seedance-video-study.md). No detector or external upload
 runs during processing. The standalone invisible command expects visible labels
 to have been handled already; `video all` runs its existing visible stage first.
 
-## Apply the experimental CUDA 3D Wan 2.1 video diffusion profiles and `--profile auto`
+## Apply the 3D Wan 2.1 video diffusion profiles and `--profile auto`
 
 On hosts with a hardware BF16-capable NVIDIA CUDA GPU (Ampere or newer; ROCm and
-pre-Ampere emulation are excluded), two explicit 3D causal video diffusion
-profiles preserve native resolution and frame rate on SDR 8-bit MP4, MOV, and
-M4V clips within
-the conservative decoded-frame budget (`<= 1920x1080` frame area and
-`<= 552,960,000` total decoded pixel-frames, streaming clips longer than 193
-frames through overlapping 3D causal windows with 17-frame raised-cosine
-temporal crossfades directly to the encoder without buffering the full clip in
-host RAM), and `--profile auto` automatically routes eligible ByteDance/Seedance
-MP4, MOV, and M4V clips (`<= 1920x1080` frame area and `>= 8 GiB` total GPU VRAM,
-stepping down from 193-frame to 81-frame chunks on 1080p or `< 16 GiB` CUDA and
-skipping the UMT5 text encoder whenever the static neutral prompt embedding is
-cached locally) to
-`wan21-seedance-experimental` on BF16 CUDA (`seedance-experimental` on CPU/MPS
-for MP4, or `synthid` for MOV/M4V/MKV/WebM or when the auto Wan budget is exceeded) and
-other eligible SDR 8-bit MP4, MOV, and M4V clips to
-`wan21-synthid-experimental` on BF16 CUDA (`synthid` fallback otherwise):
+pre-Ampere emulation are excluded) or Apple Silicon MPS, two
+3D causal video diffusion profiles preserve native resolution and frame rate on
+SDR 8-bit and 10-bit HDR clips across all 7 containers (`.mp4`, `.mov`, `.m4v`,
+`.mkv`, `.webm`, `.avi`, `.flv`), using 1080p-guided high-frequency texture
+restoration above `1920x1080` and streaming long clips through
+overlapping 3D causal windows (`193/17` on CUDA, `17/5` on MPS) with raised-cosine temporal crossfades
+directly to the encoder without buffering the full clip in host RAM.
+`--profile auto` automatically routes eligible ByteDance/Seedance clips
+(`>= 8 GiB` total GPU VRAM on BF16 CUDA or `>= 16 GiB` host RAM on Apple Silicon MPS,
+stepping down to 81-frame chunks on 1080p or `< 16 GiB` CUDA, 17-frame chunks on MPS,
+and skipping the UMT5 text encoder whenever the static neutral prompt embedding is cached locally) to
+`wan21-seedance` on BF16 CUDA or `>= 16 GiB` MPS (`seedance` on CPU or `< 16 GiB` MPS) and other eligible clips
+to `wan21-synthid` on BF16 CUDA or Apple Silicon MPS with `>= 16 GiB` RAM
+(`synthid` fallback otherwise). A clip whose model nothing names keeps its pixels:
 
 ```bash
 remove-ai-watermarks video all input.mp4 -o clean.mp4 --invisible --profile auto
-remove-ai-watermarks video invisible veo.mp4 -o veo_clean.mp4 --profile wan21-synthid-experimental
-remove-ai-watermarks video all seedance.mp4 -o seedance_clean.mp4 --invisible --profile wan21-seedance-experimental
+remove-ai-watermarks video invisible veo.mp4 -o veo_clean.mp4 --profile wan21-synthid
+remove-ai-watermarks video all seedance.mp4 -o seedance_clean.mp4 --invisible --profile wan21-seedance
 ```
 
 Both load pinned Apache-2.0 `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` (`0fad780a534b6463e45facd96134c9f345acfa5b`,
-attribution in `licenses/wan/NOTICE.txt`) with an FP32 tiled/sliced 3D
-`AutoencoderKLWan`, BF16 `WanVideoToVideoPipeline`, and `UniPCMultistepScheduler`
-(`flow_shift=3.0`, 20 steps, `guidance_scale=1.0`), using `strength=0.38` for
-`wan21-synthid-experimental` and `strength=0.12` for `wan21-seedance-experimental`.
-Both accept `--quality [delivery|master]`, `--seed`, and `--device [auto|cuda|mps]`
-(explicit `mps` runs the transformer in FP16 on Apple silicon; `auto` and
-`--profile auto` never select MPS), while rejecting 2D VAE SynthID tuning options. Neither performs per-file oracle
-verification.
+attribution in `licenses/wan/NOTICE.txt`) with tiled/sliced 3D
+`AutoencoderKLWan` (FP32 on CUDA; FP16 with `256/192` spatial tiling on MPS),
+`WanVideoToVideoPipeline` (BF16 on CUDA; FP16 with 1024-token query-chunked
+attention on MPS), `UniPCMultistepScheduler` (`flow_shift=3.0`, 20 steps,
+`guidance_scale=1.0`), and CIE Lab ultra-low-frequency color anchoring on all
+outputs, using `strength=0.20` for `wan21-synthid` and `strength=0.12` for
+`wan21-seedance`. Both accept `--quality [delivery|master]`, `--seed`, and
+`--device [auto|cuda|mps]` (on Apple Silicon MPS, `auto` selects `mps` when host
+memory is `>= 16 GiB` and uses `17`-frame chunks with `5`-frame raised-cosine
+overlap), while rejecting 2D VAE SynthID tuning options. Neither performs
+per-file oracle verification.
+
+The source tree also includes `scripts/video_synthid_blend.py` for the
+Veo quality study. It combines already regenerated Wan and 2D outputs with
+matched frame timestamps. See the verified examples and motion trade-offs in
+[Video SynthID quality research](video-synthid-quality-research.md#native-720p-blend-2026-12-04).
 
 ## Remove a supported visible video mark
 
@@ -825,10 +877,11 @@ must also remain anchored instead of drifting with a scene object. Matching
 provider provenance may relax the visual score only for registered
 provenance-aware marks; metadata alone never creates a detection.
 
-`--mark auto` is the default. It evaluates all eighteen supported video marks in one decode pass and
+`--mark auto` is the default. It evaluates every supported video mark in one decode pass and
 selects the first stable match in specificity order (`sora`, `veo`, `dreamina`, `jimeng`,
 `jimeng_pill`, `seedance`, `doubao`, `dola`, `hailuo`, `vidu`, `wan`, `qwen`, `yuanbao`,
-`baidu`, `runninghub`, `microsoft`, `generic_ai_label`, then `kling`), co-selecting spatially
+`baidu`, `runninghub`, `microsoft`, `pixverse`, `luma`, `heygen`, `sync_labs`,
+`tiktok_ai`, `runway`, `higgsfield`, `generic_ai_label`, then `kling`), co-selecting spatially
 disjoint vendor-compatible marks (such as `jimeng` + `jimeng_pill`) in a single pass. Their confidence scores are independently calibrated and
 are not compared across providers. Valid Google AI-video provenance resolves a
 stable Sora/Veo match in favor of Veo when their regions overlap or Veo spans
@@ -845,10 +898,9 @@ timestamped in-memory NUT bridge so the output retains the source frame
 intervals instead of flattening them to a constant rate. A non-zero source
 start PTS and the copied audio start offset are preserved as well.
 Supported input and output containers are MP4, MOV, M4V, WebM, MKV, AVI, and
-FLV; the output extension must match the input. The default `cv2` backend is
-fast but can smear structured backgrounds. Select `--backend migan` or
-`--backend lama` for a learned fill, or `--backend auto` to choose the best
-installed backend.
+FLV; the output extension must match the input. The default `--backend auto`
+chooses the best installed backend (LaMa, then MI-GAN, then `cv2`). `cv2` is fast
+but can smear structured backgrounds; select `migan` or `lama` for a learned fill.
 
 `--temporal-consistency` is enabled by default. It motion-aligns the preceding
 accepted fill, requires overlapping removal masks and matching source context,
@@ -901,7 +953,7 @@ remove-ai-watermarks invisible image.png -o clean.png
 ```
 
 The command normally skips regeneration when no supported local signal is
-detected. Use `--force` when you know the image should be processed:
+detected. A visible Gemini sparkle counts as a Google signal. Use `--force` when you know the image should be processed:
 
 ```bash
 remove-ai-watermarks invisible image.png -o clean.png --force
@@ -916,7 +968,7 @@ also applies to `batch --mode invisible`.
 
 `--vendor` selects the cohort the default strength resolves from. `auto`
 (the default) derives it from product-specific C2PA provenance for
-OpenAI/Google/Microsoft. The standalone AI IPTC tag is a shared standard and
+OpenAI/Google/Microsoft (`amazon` and `bfl` are also accepted for stripped Amazon Bedrock Nova/Titan and Black Forest Labs FLUX images, using the default `qwen-zimage` resolution curve). The standalone AI IPTC tag is a shared standard and
 does not select Meta; use `--vendor meta` only when the source is independently
 known. An explicit value both names the cohort for stripped files
 and implies the scrub runs -- naming the cohort asserts the pixel watermark is
@@ -982,57 +1034,13 @@ completed baseline. The default profile and `auto` routing remain unchanged.
 The Qwen-2.1 profile requires compliance with the non-commercial Qwen Research
 License; it is never selected by `auto`.
 
-### Restore operator-verified text
+### Restore operator-verified text (Python API)
 
-`--text-manifest` enables the experimental `vae-glyphs` post-pass. It reconstructs
-the source with the selected profile's VAE, erases the annotated candidate glyphs
-with LaMa, and composites only the reconstructed glyph cores through source-derived
-silhouettes. It does not run OCR or choose which strings are correct. The optional
-Qwen-only `--fidelity-anchor` described below additionally blends 15% of the
-reconstruction across the full frame.
-
-Install the combined extra and run only with an operator-verified manifest:
-
-```bash
-uv tool install --force "remove-ai-watermarks[text-restoration]"
-remove-ai-watermarks invisible image.png -o clean.png \
-  --pipeline qwen-zimage --text-manifest verified-lines.json --force
-```
-
-The option works with `qwen-zimage`, `qwen21-zimage`, `sdxl-zimage`, `chroma-zimage`,
-and `auto`. Each concrete profile reconstructs the donor through its own already
-loaded VAE; for Google provenance, `auto` therefore keeps the normal SDXL route.
-
-``verified: true`` may also be set by an automated operator that attests
-machine-verified geometry: stability-gated detector boxes inside sane caps. Such
-operators should use the geometry-only schema 2, which carries no transcription
-or script metadata.
-
-Since 0.27.1 the global 15% Qwen-VAE fidelity-anchor blend is off by default and
-remains available only with `qwen-zimage`: it
-was measured to return detector-visible OpenAI SynthID on poster-scale manifests
-(official Content Provenance API, 2026-08-19). `--fidelity-anchor` restores the
-0.27.0 research behavior; text-box fidelity lost by the default is well under one
-MAE point on the measured fixtures.
-
-The manifest is a JSON object with `verified: true`, decoded RGB dimensions,
-`source_pixel_sha256`, and a non-empty `lines` array. Schema 1 is retained for
-manually reviewed annotations: each line has an integer `[x1, y1, x2, y2]` box,
-exact `text`, a non-empty `script`, and an optional angle from -30 to 30 degrees.
-Schema 2 is geometry-only: each line has the box and optional angle, with no
-required `text` or `script`. Lines must be in top-to-bottom, left-to-right order.
-The hash binds the annotations to decoded RGB geometry and pixels, so metadata-only
-container changes remain valid while a resized or edited source fails closed. The
-experimental helper
-`remove_ai_watermarks._internal.text_restoration.source_pixel_sha256` computes it.
-
-This mode is supported by every profile at native geometry with `humanize=0` and
-`unsharp=0`. An unset adaptive-polish option is forced off so verified text remains
-the final pixel-writing stage; an explicit request to enable it is rejected. `all`
-also accepts the flag, but its
-manifest must match the pixels entering the invisible stage; if visible-mark
-removal changes those pixels, the hash check rejects the run. One oracle verdict does
-not certify another manifest, seed, model/runtime version, or output hash.
+Operator-verified text restoration (`text_manifest=Path("verified-lines.json")` on
+`InvisibleOptions` / `InvisibleEngine.remove_watermark`) is exposed exclusively
+through the [Python API](python-api.md#restore-operator-verified-text) and has no
+CLI flag. Install `remove-ai-watermarks[text-restoration]` when calling it from
+Python.
 
 ### Work with limited memory
 
@@ -1075,8 +1083,6 @@ reach for one only when you know why the default is wrong for your file.
 | `--pipeline` | Profile: `qwen-zimage` (default), `qwen21-zimage` (Qwen Research License: non-commercial/personal use only), `sdxl-zimage`, `chroma-zimage`, `auto`. |
 | `--seed` | Fixed at 0 by default: every profile is certified at that seed, and removal near the floor is seed-dependent. |
 | `--controlnet-scale` | Canny ControlNet conditioning on the global stage. Higher keeps the original structure and text closer. |
-| `--humanize` | Analog film grain, 0 = off, typical 2.0-6.0. |
-| `--unsharp` | Unsharp-mask sharpening, 0 = off. |
 | `--adaptive-polish` / `--no-adaptive-polish` | Overrides the profile's own choice. Unset lets the profile decide: off for `qwen-zimage` and `qwen21-zimage`, whose outputs already match the input's detail level, on for `sdxl-zimage`. |
 | `--max-resolution` | Cap the long side before diffusion; 0 = native. |
 | `--tile`, `--tile-size`, `--tile-overlap` | Tiled regeneration for large inputs, as above. |
@@ -1114,8 +1120,8 @@ cleaning, and `deep-clean` activates `--force` pixel/waveform regeneration) are 
 `video all` with audio inspection (pixel regeneration only with `--force`, `--preset deep-clean`, or an
 explicit `--vendor`), an audio file runs `audio all --invisible --scheme auto`,
 and a text file runs `text all` (regeneration only with `--force` or `--preset deep-clean`). On these
-inputs `--vendor` also accepts the audio cohorts (`elevenlabs`, `suno`, `udio`,
-`cartesia`, `resemble`); an audio-only cohort on an image is a usage error. Use
+inputs `--vendor` also accepts the audio/video cohorts (`producer`, `elevenlabs`, `suno`, `udio`,
+`cartesia`, `resemble`, `mirelo`, `inworld`, `bytedance`, `amazon`, `xai`, `alibaba`, `minimax`, `bfl`); an audio-only cohort on an image is a usage error. Use
 the media-specific commands for any other option.
 After the visible stage, `all` reports whether the once-filled result was
 validated as cleaned, still produced an overlapping residual (`Partial`), or
@@ -1190,7 +1196,7 @@ Scripts should check the process exit code and the output path. The detailed
 per-command contract is maintained in
 [module internals](module-internals.md#command-line-interface).
 
-## Public-model video messages (experimental)
+## Public-model video messages
 
 ```bash
 remove-ai-watermarks video message identify input.mp4 --scheme videoseal --reference "$ENCODER_MESSAGE_HEX" --json
@@ -1228,8 +1234,8 @@ defaults to 512; output sampling is at most 12 fps. VAE runs float32 on
 The JSON result includes delivered-file SSIM, PSNR, temporal measurements, and
 `quality_passed`.
 
-Processing accepts one video stream with optional audio streams and uniform,
-zero-based video timestamps. Outputs are MP4, MOV, or M4V, defaulting to
+Processing accepts one video stream with optional audio streams and keeps frame
+times. AVI and FLV output needs a steady frame rate and a zero start. Outputs are MP4, MOV, M4V, MKV, WebM, AVI, or FLV, defaulting to
 `SOURCE_message_processed.mp4`. Audio is copied with packet, timing, decoded
 sample, language, and disposition checks. Its watermarks remain unverified.
 Source metadata is dropped. Additional stream types and unsupported timelines

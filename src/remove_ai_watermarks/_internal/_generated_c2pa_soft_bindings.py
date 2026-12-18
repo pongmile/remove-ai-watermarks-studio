@@ -1,7 +1,7 @@
 """Generated C2PA soft-binding registry; do not edit by hand.
 
 Source: https://raw.githubusercontent.com/c2pa-org/softbinding-algorithm-list/main/softbinding-algorithm-list.json
-Revision: 529093be86d6b6dad6f0fb912a138740f2b5d2b4
+Revision: 69c2a920ee44da0a1a21c1b678ce0643a1a2ba16
 Source license: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
 Changes: validated, ordered, and reduced to fields used at runtime; descriptions
 are shortened to their first sentence for display.
@@ -12,7 +12,7 @@ from __future__ import annotations
 C2PA_SOFT_BINDING_SOURCE_URL = (
     "https://raw.githubusercontent.com/c2pa-org/softbinding-algorithm-list/main/softbinding-algorithm-list.json"
 )
-C2PA_SOFT_BINDING_SOURCE_REVISION = "529093be86d6b6dad6f0fb912a138740f2b5d2b4"
+C2PA_SOFT_BINDING_SOURCE_REVISION = "69c2a920ee44da0a1a21c1b678ce0643a1a2ba16"
 C2PA_SOFT_BINDING_SOURCE_LICENSE = "CC BY 4.0"
 
 C2PA_SOFT_BINDING_ROWS: tuple[
@@ -33,7 +33,7 @@ C2PA_SOFT_BINDING_ROWS: tuple[
         2,
         "org.atsc.a336",
         "watermark",
-        ("audio", "video", "image"),
+        ("audio", "video"),
         (),
         "ATSC watermarking (A/334, A/335, A/336)",
         "2024-05-17T15:43:00.000Z",
@@ -526,10 +526,10 @@ C2PA_SOFT_BINDING_ROWS: tuple[
         "watermark",
         ("image",),
         (),
-        "BlockFact invisible image watermarking for provenance",
+        "Deprecated",
         "2026-07-10T16:00:00.000Z",
         ("https://api.blockfact.io/api/soft-binding/v1",),
-        False,
+        True,
     ),
     (
         46,
@@ -966,6 +966,110 @@ C2PA_SOFT_BINDING_ROWS: tuple[
         "castLabs forensic watermarking session-v1 variant for video manifest recovery",
         "2026-11-10T00:00:00.000Z",
         (),
+        False,
+    ),
+    (
+        81,
+        "io.blockfact.image.watermark.32",
+        "watermark",
+        ("image",),
+        (),
+        "BlockFact invisible image watermark for provenance recovery",
+        "2026-11-18T00:00:00.000Z",
+        ("https://api.blockfact.io/api/soft-binding/v1",),
+        False,
+    ),
+    (
+        82,
+        "no.incremental.jeevo.videoseal-1.0",
+        "watermark",
+        ("image", "video"),
+        ("image/png", "image/jpeg", "image/webp", "video/mp4"),
+        (
+            "Jeevo (Incremental AS) deployment of Meta FAIR's Video Seal 1.0 invisible watermark "
+            "(256-bit model, MIT, weights unchanged)"
+        ),
+        "2026-11-12T00:00:00Z",
+        ("https://api.jeevo.ai/v1/softbinding",),
+        False,
+    ),
+    (
+        83,
+        "no.incremental.jeevo.audioseal-0.2",
+        "watermark",
+        ("audio",),
+        ("audio/mpeg", "audio/wav"),
+        (
+            "Jeevo (Incremental AS) deployment of Meta FAIR's AudioSeal 0.2.1 invisible audio "
+            "watermark (16-bit message, MIT, weights unchanged) in AI-generated speech, music and "
+            "video sound tracks"
+        ),
+        "2026-11-12T00:00:00Z",
+        ("https://api.jeevo.ai/v1/softbinding",),
+        False,
+    ),
+    (
+        84,
+        "tech.lumid.fingerprint.v1",
+        "fingerprint",
+        ("image",),
+        (),
+        "Lumid image fingerprinting algorithm v1",
+        "2026-11-19T00:00:00Z",
+        (),
+        False,
+    ),
+    (
+        85,
+        "com.a21social.videoseal.1",
+        "watermark",
+        ("video",),
+        ("video/mp4",),
+        "A21 Social deployment of Meta FAIR's Video Seal 1.0 invisible video watermark",
+        "2026-12-03T00:00:00Z",
+        (),
+        False,
+    ),
+    (
+        86,
+        "ai.wazza.videoseal.1",
+        "watermark",
+        ("image", "video"),
+        ("image/png", "image/jpeg", "image/webp", "video/mp4", "video/quicktime"),
+        (
+            "Wazza Pro deployment of Meta FAIR's Video Seal 1.0 invisible watermark (256-bit model, "
+            "MIT, weights unchanged) in every AI-generated picture and video frame"
+        ),
+        "2026-12-05T00:00:00Z",
+        (),
+        False,
+    ),
+    (
+        87,
+        "ai.wazza.audioseal.1",
+        "watermark",
+        ("audio",),
+        ("audio/mpeg", "audio/wav", "audio/flac", "audio/mp4"),
+        (
+            "Wazza Pro deployment of Meta FAIR's AudioSeal 0.2 invisible audio watermark (16-bit "
+            "message, MIT, weights unchanged) in AI-generated sound effects, music, voices and dubs"
+        ),
+        "2026-12-05T00:00:00Z",
+        (),
+        False,
+    ),
+    (
+        88,
+        "com.widar.watermark.1",
+        "watermark",
+        ("audio", "image", "text", "video"),
+        (),
+        (
+            "widar invisible watermark for AI-generated images, audio, video and text; its "
+            "identifier recovers the original C2PA manifest through widar's soft binding resolution API"
+        ),
+        "2026-12-08T00:00:00.000Z",
+        ("https://api.widar.com/c2pa/softbinding",),
         False,
     ),
 )

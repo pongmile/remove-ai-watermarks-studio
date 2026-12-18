@@ -113,8 +113,19 @@ class TestNonBgrInputs:
         bgra[..., 3] = 200  # opaque-ish alpha plane
         out = erase(bgra, boxes=[(40, 40, 20, 20)], backend="cv2", dilate=0)
         assert out.shape == bgra.shape
-        # alpha plane is carried through unchanged
+        # uniform alpha plane stays unchanged
         assert np.array_equal(out[..., 3], bgra[..., 3])
+
+    def test_bgra_inpaints_opaque_mark_over_transparent_background(self):
+        bgra = np.zeros((100, 100, 4), np.uint8)
+        bgra[10:30, 10:30, :3] = 180
+        bgra[10:30, 10:30, 3] = 255  # unmasked artwork stays opaque
+        bgra[50:70, 50:70, :3] = 240
+        bgra[50:70, 50:70, 3] = 200  # opaque mark stamped over transparent background
+        out = erase(bgra, boxes=[(50, 50, 20, 20)], backend="cv2", dilate=2)
+        assert out.shape == bgra.shape
+        assert np.all(out[50:70, 50:70, 3] == 0)
+        assert np.array_equal(out[10:30, 10:30], bgra[10:30, 10:30])
 
 
 class TestBackendTable:
@@ -207,7 +218,18 @@ class TestLamaChannelHandling:
         bgra[..., 3] = 200  # opaque-ish alpha plane
         out = erase(bgra, boxes=[(40, 40, 20, 20)], backend="lama")
         assert out.shape == bgra.shape
-        assert np.array_equal(out[..., 3], bgra[..., 3])  # alpha carried through unchanged
+        assert np.array_equal(out[..., 3], bgra[..., 3])  # uniform alpha stays unchanged
+
+    @pytest.mark.usefixtures("_fake_lama")
+    def test_bgra_inpaints_opaque_mark_over_transparent_background(self):
+        bgra = np.zeros((100, 100, 4), np.uint8)
+        bgra[10:30, 10:30, 3] = 255
+        bgra[50:70, 50:70, :3] = 240
+        bgra[50:70, 50:70, 3] = 200
+        out = erase(bgra, boxes=[(50, 50, 20, 20)], backend="lama", dilate=2)
+        assert out.shape == bgra.shape
+        assert np.all(out[50:70, 50:70, 3] == 0)
+        assert np.all(out[10:30, 10:30, 3] == 255)
 
 
 class TestMiganBackend:
@@ -246,6 +268,7 @@ class TestMiganWrapper:
             def run(self, _outputs, feeds):
                 self.outer.captured["mask"] = feeds["mask"]
                 self.outer.captured["image_shape"] = feeds["image"].shape
+                self.outer.captured["image"] = feeds["image"]
                 img = feeds["image"]  # (1,3,H,W) RGB
                 red = np.zeros_like(img)
                 red[:, 0] = 255  # pure red in RGB
@@ -265,6 +288,29 @@ class TestMiganWrapper:
         m = self.captured["mask"][0, 0]
         assert m[50, 50] == 0
         assert m[10, 10] == 255
+
+    @pytest.mark.usefixtures("_fake_migan")
+    def test_hole_reaches_the_model_without_the_erased_label(self):
+        # MI-GAN copies what it sees under the hole, so a white label fed as-is came
+        # back as a white streak. The hole must reach it pre-filled from the surround.
+        img = np.full((200, 300, 3), 60, np.uint8)
+        img[90:110, 50:250] = 255
+        erase(img, boxes=[(40, 80, 220, 40)], backend="migan", dilate=0)
+        fed = self.captured["image"][0]
+        hole = self.captured["mask"][0, 0] == 0
+        assert hole.any()
+        assert int(fed[:, hole].max()) < 120
+
+    @pytest.mark.usefixtures("_fake_migan")
+    def test_bgra_inpaints_opaque_mark_over_transparent_background(self):
+        bgra = np.zeros((100, 100, 4), np.uint8)
+        bgra[10:30, 10:30, 3] = 255
+        bgra[50:70, 50:70, :3] = 240
+        bgra[50:70, 50:70, 3] = 200
+        out = erase(bgra, boxes=[(50, 50, 20, 20)], backend="migan", dilate=2)
+        assert out.shape == bgra.shape
+        assert np.all(out[50:70, 50:70, 3] == 0)
+        assert np.all(out[10:30, 10:30, 3] == 255)
 
     @pytest.mark.usefixtures("_fake_migan")
     def test_crops_around_mask_so_onnx_input_is_bounded(self):
@@ -393,3 +439,27 @@ class TestLamaSixteenBit:
         assert fake_lama["max"] <= 1.0
         assert out.dtype == np.uint16
         assert out[45, 45].max() > 30000
+
+
+class TestLamaSquareCrop:
+    """LaMa resizes its crop to a fixed square, so a wide text-mark crop must be squared
+    first or the mark is squashed on one axis before inference."""
+
+    def test_a_wide_bottom_strip_reaches_the_model_square(self):
+        from remove_ai_watermarks.region_eraser import _prepare_lama_crop
+
+        img = np.full((1000, 1500, 3), 90, np.uint8)
+        mask = np.zeros((1000, 1500), np.uint8)
+        mask[960:990, 600:1100] = 255
+        prepared = _prepare_lama_crop(img, mask, 512)
+        assert prepared is not None
+        x0, y0, x1, y1 = prepared[0]
+        assert x1 - x0 == y1 - y0
+        assert y1 == 1000  # shifted inward from the bottom edge, not cut off
+        assert x0 <= 600
+        assert x1 >= 1100
+
+    def test_the_square_never_leaves_a_frame_smaller_than_the_crop(self):
+        from remove_ai_watermarks.region_eraser import _squared_box
+
+        assert _squared_box((0, 80, 600, 100), 120, 600) == (0, 0, 600, 120)

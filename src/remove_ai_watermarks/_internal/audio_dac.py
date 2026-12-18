@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from remove_ai_watermarks._internal import audio_resampling as src
+from remove_ai_watermarks._internal.audio_chunks import run_chunked_model_stem
 from remove_ai_watermarks._internal.audio_quality import sha256_file
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,9 @@ FIXED_QUANTIZERS = 3
 _SILENT_STEM_RMS = 1e-5
 _HEADROOM_CEILING = 0.95
 _PEAK_CEILING = 0.999
+_MAX_SINGLE_PASS_FRAMES = 512 * 2586  # ~30.0 s on the 44.1 kHz model grid
+_CHUNK_CORE_HOPS = 1722  # ~20.0 s core step per chunk
+_CHUNK_CONTEXT_HOPS = 48  # ~0.56 s context on each side (>6x DAC receptive field)
 _MODEL_LOCK = threading.RLock()
 
 
@@ -105,6 +109,53 @@ def load_pinned_model(*, local_files_only: bool = True, device: str = "cpu") -> 
     return model.to(device).train(False)
 
 
+def validate_preserve_hf_hz(preserve_hf_hz: float, sample_rate: int) -> None:
+    """Validate an explicit high-frequency crossover cutoff for ``sample_rate``."""
+    import math
+
+    if not math.isfinite(preserve_hf_hz) or preserve_hf_hz < 8000.0 or preserve_hf_hz > sample_rate * 0.45:
+        raise ValueError(f"preserve_hf_hz must be between 8000 and {sample_rate * 0.45:.0f} Hz for {sample_rate} Hz")
+
+
+@lru_cache(maxsize=16)
+def _hf_crossover_sos(preserve_hf_hz: float, sample_rate: int) -> tuple[Any, Any]:
+    sig = import_module("scipy.signal")
+    return (
+        sig.butter(8, preserve_hf_hz, btype="low", fs=sample_rate, output="sos"),
+        sig.butter(8, preserve_hf_hz, btype="high", fs=sample_rate, output="sos"),
+    )
+
+
+def clear_model_cache() -> None:
+    """Release cached DAC models from CPU/accelerator memory."""
+    with _MODEL_LOCK:
+        load_pinned_model.cache_clear()
+        _hf_crossover_sos.cache_clear()
+
+
+def blend_hf_crossover(
+    processed: Any,
+    original: Any,
+    sample_rate: int,
+    preserve_hf_hz: float,
+) -> Any:
+    """Preserve original high-frequency transients above ``preserve_hf_hz`` via zero-phase Butterworth crossover."""
+    validate_preserve_hf_hz(preserve_hf_hz, sample_rate)
+    if processed.shape[0] < 64:
+        return processed
+    np = import_module("numpy")
+    sig = import_module("scipy.signal")
+    sos_lp, sos_hp = _hf_crossover_sos(float(preserve_hf_hz), int(sample_rate))
+    lp_proc = sig.sosfiltfilt(sos_lp, processed, axis=0)
+    lp_orig = sig.sosfiltfilt(sos_lp, original, axis=0)
+    in_lp_rms = float(np.sqrt(np.mean(np.square(lp_orig, dtype=np.float64))))
+    out_lp_rms = float(np.sqrt(np.mean(np.square(lp_proc, dtype=np.float64))))
+    if in_lp_rms >= 1e-6 and out_lp_rms >= 1e-6:
+        lp_proc = lp_proc * (in_lp_rms / out_lp_rms)
+    out = lp_proc + sig.sosfiltfilt(sos_hp, original, axis=0)
+    return np.asarray(out, dtype=np.float32)
+
+
 def resynthesize(
     samples: Any,
     sample_rate: int,
@@ -112,12 +163,15 @@ def resynthesize(
     stereo_mode: str = "ms",
     local_files_only: bool = True,
     device: str = "cpu",
+    preserve_hf_hz: float | None = None,
 ) -> Any:
     """Resynthesize a finite mono or stereo signal on its exact native sample grid."""
     if not is_available():
         raise ImportError("DAC requires the optional numerical and Transformers codec dependencies")
     if stereo_mode not in {"ms", "lr"}:
         raise ValueError("DAC stereo mode must be ms or lr")
+    if preserve_hf_hz is not None:
+        validate_preserve_hf_hz(preserve_hf_hz, sample_rate)
     np = import_module("numpy")
     torch = import_module("torch")
     value = np.asarray(samples)
@@ -133,46 +187,74 @@ def resynthesize(
     stems_native = (
         np.column_stack(((value[:, 0] + value[:, 1]) / 2, (value[:, 0] - value[:, 1]) / 2)) if mid_side else value
     )
-    prepared = src.pad_model(src.forward(stems_native, clock), clock)
-    if not np.isfinite(prepared).all():
+    stem_rms = [
+        float(np.sqrt(np.mean(np.square(stems_native[:, ch], dtype=np.float64)))) for ch in range(stems_native.shape[1])
+    ]
+    active_indices = [ch for ch, rms in enumerate(stem_rms) if rms >= _SILENT_STEM_RMS]
+    if not active_indices:
+        return np.zeros_like(value, dtype=np.float32)
+
+    prepared_active = src.pad_model(src.forward(stems_native[:, active_indices], clock), clock)
+    if not np.isfinite(prepared_active).all():
         raise ValueError("DAC prepared input must be finite")
 
-    output_channels: list[Any] = []
+    scales: list[float] = []
+    scaled_cols: list[Any] = []
+    for pos in range(len(active_indices)):
+        model_stem = prepared_active[:, pos]
+        peak_in = float(np.max(np.abs(model_stem)))
+        scale = min(32.0, 0.50 / max(peak_in, 1e-6)) if peak_in > 1e-6 else 1.0
+        scales.append(scale)
+        scaled_cols.append(np.ascontiguousarray(model_stem * scale, dtype=np.float32))
+
+    decoded_by_channel: dict[int, Any] = {}
     with _MODEL_LOCK, torch.inference_mode():
         model = (
             load_pinned_model(local_files_only=local_files_only)
             if device == "cpu"
             else load_pinned_model(local_files_only=local_files_only, device=device)
         )
-        for channel in range(prepared.shape[1]):
-            native_stem = stems_native[:, channel]
-            in_rms = float(np.sqrt(np.mean(np.square(native_stem, dtype=np.float64))))
-            if in_rms < _SILENT_STEM_RMS:
-                output_channels.append(np.zeros_like(native_stem, dtype=np.float32))
-                continue
-            model_stem = prepared[:, channel]
-            peak_in = float(np.max(np.abs(model_stem)))
-            scale = _HEADROOM_CEILING / max(peak_in, 1e-6) if peak_in > _HEADROOM_CEILING else 1.0
-            dac_in = (
-                torch.from_numpy(np.ascontiguousarray(model_stem * scale, dtype=np.float32)).view(1, 1, -1).to(device)
-            )
+
+        def _decode_dac_window(window_samples: Any) -> Any:
+            dac_in = torch.from_numpy(window_samples).view(1, 1, -1).to(device)
             encoded = model.encode(dac_in, n_quantizers=FIXED_QUANTIZERS)
             decoded_tensor = model.decode(audio_codes=encoded.audio_codes).audio_values
-            decoded = decoded_tensor.reshape(-1).detach().to(device="cpu", dtype=torch.float32).numpy() / scale
-            if decoded.shape[0] < clock.padded_frames:
-                raise RuntimeError("DAC returned fewer samples than expected for the padded model grid")
-            decoded = decoded[: clock.padded_frames]
+            return decoded_tensor.reshape(-1).detach().to(device="cpu", dtype=torch.float32).numpy()
+
+        for pos, channel in enumerate(active_indices):
+            decoded = (
+                run_chunked_model_stem(
+                    scaled_cols[pos],
+                    hop=512,
+                    max_single_pass_frames=_MAX_SINGLE_PASS_FRAMES,
+                    core_hops=_CHUNK_CORE_HOPS,
+                    context_hops=_CHUNK_CONTEXT_HOPS,
+                    run_window=_decode_dac_window,
+                    label="DAC",
+                )
+                / scales[pos]
+            )
             if not np.isfinite(decoded).all():
                 raise RuntimeError("DAC returned nonfinite samples")
-            restored = src.inverse(src.unpad_model(decoded, clock), clock)
-            out_rms = float(np.sqrt(np.mean(np.square(restored, dtype=np.float64))))
-            if out_rms > 1e-6:
-                restored = restored * (in_rms / out_rms)
-            output_channels.append(np.asarray(restored, dtype=np.float32))
+            decoded_by_channel[channel] = decoded
+
+    output_channels: list[Any] = []
+    for channel in range(stems_native.shape[1]):
+        if channel not in decoded_by_channel:
+            output_channels.append(np.zeros_like(stems_native[:, channel], dtype=np.float32))
+            continue
+        restored = src.inverse(src.unpad_model(decoded_by_channel[channel], clock), clock)
+        in_rms = stem_rms[channel]
+        out_rms = float(np.sqrt(np.mean(np.square(restored, dtype=np.float64))))
+        if out_rms > 1e-6:
+            restored = restored * (in_rms / out_rms)
+        output_channels.append(np.asarray(restored, dtype=np.float32))
 
     delivered = np.column_stack(output_channels)
     if mid_side:
         delivered = np.column_stack((delivered[:, 0] + delivered[:, 1], delivered[:, 0] - delivered[:, 1]))
+    if preserve_hf_hz is not None:
+        delivered = blend_hf_crossover(delivered, value, sample_rate, preserve_hf_hz)
     peak = float(np.max(np.abs(delivered)))
     if peak > _PEAK_CEILING:
         delivered = delivered * (_PEAK_CEILING / peak)

@@ -31,14 +31,17 @@ endpoint contract or supply a compatible waveform/pixel decoder.
 | `com.etchv.watermark.1` | watermark | `api.etchv.com/c2pa/v1` | request contract unverified | ? | ? |
 | `com.ottxp.koltheia.photonote.1` | fingerprint | `koltheia.ottxp.com/api/softbinding/v1` | request contract unverified | ? | ? |
 | `com.art-koffee.phash.1` | fingerprint | `www.art-koffee.com/c2pa/v1` | request contract unverified | ? | ? |
+| `no.incremental.jeevo.videoseal-1.0` / `.audioseal-0.2` | watermark | `api.jeevo.ai/v1/softbinding` | request contract unverified | ? | ? |
+| `com.widar.watermark.1` | watermark | `api.widar.com/c2pa/softbinding` | request contract unverified | ? | ? |
 
-The Etchv, KolTheia, and ArtKoffee endpoints are declared in the [packaged upstream registry revision](https://github.com/c2pa-org/softbinding-algorithm-list/blob/529093be86d6b6dad6f0fb912a138740f2b5d2b4/softbinding-algorithm-list.json).
-This refresh records their URLs; the providers' request and privacy contracts have not
+The Etchv, KolTheia, and ArtKoffee endpoints are declared in the [upstream registry revision that introduced them](https://github.com/c2pa-org/softbinding-algorithm-list/blob/529093be86d6b6dad6f0fb912a138740f2b5d2b4/softbinding-algorithm-list.json).
+The registry records their URLs; the providers' request and privacy contracts have not
 been verified. The library does not call them.
 
-The registry preserves `io.blockfact.audio.watermark.32` as its exact name,
-while its decoded-media declaration is image-only. The identifier does not
-establish audio or video compatibility.
+The current registry deprecates `io.blockfact.audio.watermark.32` and adds
+`io.blockfact.image.watermark.32` with the same declared resolution endpoint.
+Both entries declare images. The historical identifier remains in the snapshot
+so existing manifests can still be identified by their exact algorithm names.
 
 Sources, verified 2026-09-07 against the vendors' own pages: the Monolith
 soft-binding documentation (lookup endpoints public by design, "a verifier is
@@ -52,10 +55,15 @@ endpoint takes a Starknet transaction hash, not a soft binding).
 
 ## Unmeasured newer declarations
 
-The [registered upstream declarations](https://raw.githubusercontent.com/c2pa-org/softbinding-algorithm-list/529093be86d6b6dad6f0fb912a138740f2b5d2b4/softbinding-algorithm-list.json)
+The [registered upstream declarations](https://raw.githubusercontent.com/c2pa-org/softbinding-algorithm-list/643cb2259b5988649c239b16fa573f87e58e6104/softbinding-algorithm-list.json)
 add `com.etchv.watermark.1` (`https://api.etchv.com/c2pa/v1`),
 `com.ottxp.koltheia.photonote.1` (`https://koltheia.ottxp.com/api/softbinding/v1`),
-and `com.art-koffee.phash.1` (`https://www.art-koffee.com/c2pa/v1`) for images.
+`com.art-koffee.phash.1` (`https://www.art-koffee.com/c2pa/v1`) for images, and
+`no.incremental.jeevo.videoseal-1.0` / `no.incremental.jeevo.audioseal-0.2`
+(`https://api.jeevo.ai/v1/softbinding`) for Jeevo (Incremental AS) deployments
+of Meta FAIR Video Seal 1.0 and AudioSeal 0.2.1, and `com.widar.watermark.1`
+(`https://api.widar.com/c2pa/softbinding`) for widar's invisible watermark across
+audio, image, text, and video.
 These are registry declarations, not measured
 resolution contracts. No endpoint request was made; their required inputs and
 content/digest exposure remain unknown. No decoder or resolver is integrated.

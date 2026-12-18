@@ -20,6 +20,7 @@ from typing import Any, cast
 
 from remove_ai_watermarks._internal import audio_resampling as src
 from remove_ai_watermarks._internal._snac_network import build_snac
+from remove_ai_watermarks._internal.audio_chunks import run_chunked_model_stem
 from remove_ai_watermarks._internal.audio_quality import sha256_file
 
 log = logging.getLogger(__name__)
@@ -34,6 +35,9 @@ HOP_LENGTH = 3072
 _SILENT_STEM_RMS = 1e-5
 _HEADROOM_CEILING = 0.95
 _PEAK_CEILING = 0.999
+_MAX_SINGLE_PASS_FRAMES = HOP_LENGTH * 431  # ~30.0 s on the 44.1 kHz model grid
+_CHUNK_CORE_HOPS = 287  # ~20.0 s core step per chunk
+_CHUNK_CONTEXT_HOPS = 8  # ~0.56 s context on each side
 _MODEL_LOCK = threading.RLock()
 
 _EXPECTED_CONFIG: dict[str, Any] = {
@@ -134,6 +138,11 @@ def load_pinned_model(*, local_files_only: bool = True, device: str = "cpu") -> 
 load_pinned_model.cache_clear = lambda: (_clear_model_cache(), _load_by_device.cache_clear())  # type: ignore[attr-defined]
 
 
+def clear_model_cache() -> None:
+    """Release cached SNAC models from CPU/accelerator memory."""
+    load_pinned_model.cache_clear()  # type: ignore[attr-defined]
+
+
 def resynthesize(
     samples: Any,
     sample_rate: int,
@@ -141,12 +150,17 @@ def resynthesize(
     stereo_mode: str = "ms",
     local_files_only: bool = True,
     device: str = "cpu",
+    preserve_hf_hz: float | None = None,
 ) -> Any:
     """Resynthesize a finite mono or stereo signal on its exact native sample grid."""
     if not is_available():
         raise ImportError("SNAC requires numpy, scipy, torch, and huggingface_hub")
     if stereo_mode not in {"ms", "lr"}:
         raise ValueError("SNAC stereo mode must be ms or lr")
+    if preserve_hf_hz is not None:
+        from remove_ai_watermarks._internal.audio_dac import validate_preserve_hf_hz
+
+        validate_preserve_hf_hz(preserve_hf_hz, sample_rate)
     np = import_module("numpy")
     torch = import_module("torch")
     value = np.asarray(samples)
@@ -179,21 +193,37 @@ def resynthesize(
     if not np.isfinite(prepared_active).all():
         raise ValueError("SNAC prepared input must be finite")
 
+    scales: list[float] = []
+    scaled_cols: list[Any] = []
+    for pos in range(len(active_indices)):
+        model_stem = prepared_active[:, pos]
+        peak_in = float(np.max(np.abs(model_stem)))
+        scale = min(32.0, 0.50 / max(peak_in, 1e-6)) if peak_in > 1e-6 else 1.0
+        scales.append(scale)
+        scaled_cols.append(np.ascontiguousarray(model_stem * scale, dtype=np.float32))
+
     decoded_by_channel: dict[int, Any] = {}
     with _MODEL_LOCK, torch.inference_mode():
         model = load_pinned_model(local_files_only=local_files_only, device=device)
-        for pos, channel in enumerate(active_indices):
-            model_stem = prepared_active[:, pos]
-            peak_in = float(np.max(np.abs(model_stem)))
-            scale = _HEADROOM_CEILING / max(peak_in, 1e-6) if peak_in > _HEADROOM_CEILING else 1.0
-            snac_in = (
-                torch.from_numpy(np.ascontiguousarray(model_stem * scale, dtype=np.float32)).view(1, 1, -1).to(device)
-            )
+
+        def _decode_snac_window(window_samples: Any) -> Any:
+            snac_in = torch.from_numpy(window_samples).view(1, 1, -1).to(device)
             decoded_tensor = model.reconstruct(snac_in, n_quantizers=FIXED_QUANTIZERS)
-            decoded = decoded_tensor.reshape(-1).detach().to(device="cpu", dtype=torch.float32).numpy() / scale
-            if decoded.shape[0] < clock.padded_frames:
-                raise RuntimeError("SNAC returned fewer samples than expected for the padded model grid")
-            decoded = decoded[: clock.padded_frames]
+            return decoded_tensor.reshape(-1).detach().to(device="cpu", dtype=torch.float32).numpy()
+
+        for pos, channel in enumerate(active_indices):
+            decoded = (
+                run_chunked_model_stem(
+                    scaled_cols[pos],
+                    hop=HOP_LENGTH,
+                    max_single_pass_frames=_MAX_SINGLE_PASS_FRAMES,
+                    core_hops=_CHUNK_CORE_HOPS,
+                    context_hops=_CHUNK_CONTEXT_HOPS,
+                    run_window=_decode_snac_window,
+                    label="SNAC",
+                )
+                / scales[pos]
+            )
             if not np.isfinite(decoded).all():
                 raise RuntimeError("SNAC returned nonfinite samples")
             decoded_by_channel[channel] = decoded
@@ -213,6 +243,10 @@ def resynthesize(
     delivered = np.column_stack(output_channels)
     if mid_side:
         delivered = np.column_stack((delivered[:, 0] + delivered[:, 1], delivered[:, 0] - delivered[:, 1]))
+    if preserve_hf_hz is not None:
+        from remove_ai_watermarks._internal.audio_dac import blend_hf_crossover
+
+        delivered = blend_hf_crossover(delivered, value, sample_rate, preserve_hf_hz)
     peak = float(np.max(np.abs(delivered)))
     if peak > _PEAK_CEILING:
         delivered = delivered * (_PEAK_CEILING / peak)

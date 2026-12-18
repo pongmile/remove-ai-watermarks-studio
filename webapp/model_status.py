@@ -4,7 +4,7 @@ Tracks both:
   1. Lightweight local ONNX models (~295 MB total):
      - MI-GAN (~28 MB): ultra-fast learned visible-watermark & region inpainting
      - big-LaMa (~208 MB): highest-quality learned inpainting (textures, 16-bit)
-     - Source Classify v8 (~59 MB): 10-provider AI source/version + synthetic detector
+     - Source Classify v12: 10-provider AI source/version + synthetic detector
   2. Deep-clean diffusion profiles (Universal GPU / CPU):
      - sdxl-zimage   : Lightest & fastest (~10 GB fp16 global, works on CUDA/ROCm/XPU/MPS/DirectML/CPU)
      - qwen21-zimage : Smarter 7B + texture-fix VAE + guarded LPIPS/MSE fidelity (~41 GB, personal/research)
@@ -114,6 +114,9 @@ except Exception:
 
 try:
     from remove_ai_watermarks.source_classify import (
+        GITHUB_WEIGHTS_TAG as SOURCE_CLASSIFY_TAG,
+    )
+    from remove_ai_watermarks.source_classify import (
         MODEL_FILE as SOURCE_CLASSIFY_FILE,
     )
     from remove_ai_watermarks.source_classify import (
@@ -123,9 +126,10 @@ try:
         WEIGHTS_REVISION as SOURCE_CLASSIFY_REVISION,
     )
 except Exception:
+    SOURCE_CLASSIFY_TAG = "v12"
     SOURCE_CLASSIFY_REPO = "wiltodelta/raiw-source-classify"
-    SOURCE_CLASSIFY_FILE = "multi-provider-source-v8.npz"
-    SOURCE_CLASSIFY_REVISION = "ebc2dcf0cface677535fe7c1903dd68793ee1f30"
+    SOURCE_CLASSIFY_FILE = "multi-provider-source-v12.npz"
+    SOURCE_CLASSIFY_REVISION = "2816077edfdd26f201e3d9c41b349c7e1da85f67"
 
 # Default deep-clean profile for the web UI: lightest, fastest, fits 100% resident
 # in 16 GB VRAM (RTX 5070 Ti), and wins Google SynthID on paired quality.
@@ -161,7 +165,7 @@ _LAMA_SPEC = ModelSpec(
 _SOURCE_CLASSIFY_SPEC = ModelSpec(
     SOURCE_CLASSIFY_REPO,
     (SOURCE_CLASSIFY_FILE,),
-    "Source Classify v8 (10-provider AI detector · 59 MB)",
+    f"Source Classify {SOURCE_CLASSIFY_TAG} (10-provider AI detector)",
     "lightweight",
     store="hf",
     revision=SOURCE_CLASSIFY_REVISION,

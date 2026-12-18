@@ -26,6 +26,8 @@ import numpy as np
 from remove_ai_watermarks import image_io
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,71 @@ logger = logging.getLogger(__name__)
 # genuine mark while killing the icon/thumbnail noise band (<=96 px). Detection is
 # skipped (verdict stays "unknown", the safe default) rather than risk a false
 # positive; removal is gated on detection, so it is suppressed too.
-_MIN_DETECT_SHORT_SIDE = 200
+MIN_DETECT_SHORT_SIDE = 200
+_MIN_DETECT_SHORT_SIDE = MIN_DETECT_SHORT_SIDE
+
+# Default growth of a detector-aligned alpha footprint, as a fraction of the aligned
+# glyph height. A mark's anti-aliased edge and the resize error of its alpha asset
+# both scale with the rendered size, so a fixed one- or two-pixel dilation that
+# suffices on a small mark leaves a bright halo ring around large glyphs. Learned
+# inpainters read that ring as structure and redraw the glyph outlines: on a
+# 2048-pixel Doubao export (81-pixel glyph box) the 1-pixel footprint left every
+# outline legible after LaMa, 2 pixels left one stroke, and 3 pixels left none.
+ALIGNED_ALPHA_HALO_FRAC = 0.04
+
+
+def aligned_halo_radius(glyph_h: int, base: int = 1) -> int:
+    """Default dilation radius of an aligned alpha footprint for a glyph box ``glyph_h`` tall."""
+    return max(base, round(ALIGNED_ALPHA_HALO_FRAC * glyph_h))
+
+
+# Reach of the evidence growth around an aligned glyph footprint, as a fraction of the
+# glyph height, and the least tone gap between glyph and background that lets it run.
+# A vendor re-renders its label in a slightly heavier weight or wider tracking than
+# the bundled alpha, so the aligned footprint misses a few pixels of every stroke edge.
+# Every fill backend then keeps those edges as bright fragments of the label.
+GLYPH_EVIDENCE_REACH_FRAC = 0.12
+GLYPH_EVIDENCE_MIN_CONTRAST = 24.0
+
+
+def grow_to_glyph_evidence(gray: NDArray[Any], glyphs: NDArray[Any], mask: NDArray[Any], reach: int) -> NDArray[Any]:
+    """Extend ``mask`` over nearby pixels whose tone matches the aligned ``glyphs``.
+
+    ``glyphs`` is the undilated aligned footprint and ``mask`` its dilated removal
+    mask, both uint8 over the same ``gray`` crop. A pixel within ``reach`` of the
+    glyphs joins when its tone sits nearer the glyph median than the surrounding
+    background median and it connects to the mask. A mark that barely differs from
+    its background (under :data:`GLYPH_EVIDENCE_MIN_CONTRAST`) returns ``mask``
+    unchanged, since nothing then separates a missed stroke from texture.
+    """
+    if reach <= 0 or not glyphs.any():
+        return mask
+    # One distance transform replaces two elliptical dilations, whose cost grows with
+    # the kernel area: seconds on a large centered mark, milliseconds this way.
+    dist = cv2.distanceTransform((glyphs == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    near = dist <= reach
+    ring = (dist <= 2 * reach) & ~near
+    core = cv2.erode(glyphs, np.ones((3, 3), np.uint8))
+    core = core if core.any() else glyphs
+    if np.count_nonzero(ring) < 32:
+        return mask
+    glyph_tone = float(np.median(gray[core > 0]))
+    ground_tone = float(np.median(gray[ring]))
+    if abs(glyph_tone - ground_tone) < GLYPH_EVIDENCE_MIN_CONTRAST:
+        return mask
+    middle = (glyph_tone + ground_tone) / 2.0
+    tone = gray > middle if glyph_tone > ground_tone else gray < middle
+    candidate = ((tone & near) | (mask > 0)).astype(np.uint8)
+    _, labels = cv2.connectedComponents(candidate, connectivity=8)
+    keep = np.unique(labels[mask > 0])
+    grown = np.isin(labels, keep[keep > 0])
+    if not (grown & (mask == 0)).any():
+        return mask
+    # A template that missed strokes also misses their anti-aliased rims, which sit
+    # just under the tone midpoint: one more pixel around the whole footprint takes
+    # them in. A footprint that already fits is returned unchanged above.
+    return cv2.dilate(grown.astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
+
 
 # Provenance-confirmed NCC relaxation. When external metadata already confirms the
 # vendor (so the mark is present with high prior), a faint or slightly re-rendered
@@ -143,6 +209,11 @@ class TextMarkConfig:
     ladder: tuple[float, ...] = (0.8, 1.0, 1.25)
     rivals: tuple[str, ...] = ()
     rival_margin: float = 0.10
+    # Floor on ``glyph_detail_ncc`` between the winning match and the glyph silhouette,
+    # checked once the NCC gate accepts. Ordinary text and stripes can match a wordmark's
+    # coarse 1D envelope (word lengths, line height) while their 2D strokes do not, so
+    # this demotes them at either trust level. 0 disables it.
+    min_glyph_detail_ncc: float = 0.0
     # Multiplier applied to detect_ncc_threshold when provenance confirms the vendor.
     # Per-mark, NOT shared: see _DEFAULT_PROVENANCE_NCC_FACTOR for the measured
     # precision that forced the split. Last field so it can carry a default.
@@ -182,6 +253,10 @@ class TextMarkDetection:
     # level its own re-detect would have used -- see TextMarkEngine._strict_detection.
     provenance: bool = False
     template_asset: str | None = None
+    # The producing config's ``name``. Two variants of one mark may share an asset but
+    # locate different boxes, and ``match_box`` is relative to the producer's box, so
+    # the mask must come from that same variant (``TextMarkVariantsMixin.variant_engine``).
+    template_name: str | None = None
 
 
 def best_detection(*detections: TextMarkDetection) -> TextMarkDetection:
@@ -206,6 +281,9 @@ class TextMarkScan:
     score: float | None = None
     match_box: tuple[int, int, int, int] | None = None
     match_patch: NDArray[Any] | None = None
+    # Name of the pass that produced this scan when an engine ran an internal alternate
+    # pass under its own config (copied to ``TextMarkDetection.template_name``).
+    producer: str | None = None
 
 
 # Alpha / silhouette templates, cached per asset name. This shared cache lets every
@@ -301,6 +379,31 @@ def _template_match_best(
 def template_match_score(box_mask: NDArray[Any], scale_base: int, config: TextMarkConfig) -> float:
     """Zero-mean normalized correlation of the expected glyph against ``box_mask``."""
     return _template_match_best(box_mask, scale_base, config)[0]
+
+
+def iter_match_peaks(
+    scores: NDArray[Any],
+    template_w: int,
+    template_h: int,
+    *,
+    floor: float,
+    limit: int = 16,
+) -> Iterator[tuple[float, int, int]]:
+    """Yield distinct match peaks, strongest first, so a gate can reject one and try the next.
+
+    The strongest peak is always yielded; the rest only at or above ``floor``, so a
+    frame without a plausible match costs one ``minMaxLoc``. Around each consumed peak
+    half a template height is suppressed, and ``limit`` bounds the work on dense texture.
+    """
+    radius = max(1, min(template_w, template_h) // 2)
+    for index in range(limit):
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if index and score < floor:
+            return
+        yield float(score), int(x), int(y)
+        if index == 0:
+            scores = scores.copy()
+        scores[max(0, y - radius) : y + radius + 1, max(0, x - radius) : x + radius + 1] = -1.0
 
 
 def glyph_detail_ncc(patch: NDArray[Any], template: NDArray[Any]) -> float:
@@ -418,7 +521,14 @@ class TextMarkEngine:
         """
         return self._residual_response(image, loc, absolute=False)
 
-    def _residual_response(self, image: NDArray[Any], loc: TextMarkLocation, *, absolute: bool) -> NDArray[Any] | None:
+    def _residual_response(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        absolute: bool,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any] | None:
         """Max-normalized uint8 local-luma residual in the located box, saturation-weighted.
 
         ``absolute=False`` keeps only the POSITIVE side -- the white top-hat, for a mark
@@ -430,7 +540,7 @@ class TextMarkEngine:
         _x, _y, bw, bh = loc.bbox
         if bh < 16 or bw < 16:
             return None
-        luma, sat, local_bg = self._roi_fields(image, loc)
+        luma, sat, local_bg = self._roi_fields(image, loc) if _fields is None else _fields
         residual = luma - local_bg
         resp = (np.abs(residual) if absolute else np.clip(residual, 0, None)) * (sat < c.max_saturation)
         peak = float(resp.max())
@@ -438,7 +548,13 @@ class TextMarkEngine:
             return None
         return (resp / peak * 255).astype(np.uint8)
 
-    def _detect_response(self, image: NDArray[Any], loc: TextMarkLocation) -> NDArray[Any] | None:
+    def _detect_response(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any] | None:
         """The uint8 image the ladder sweep correlates the silhouette against, chosen by
         ``TextMarkConfig.detect_frontend``. ``binary`` runs no sweep and never reaches here."""
         frontend = self.config.detect_frontend
@@ -448,9 +564,9 @@ class TextMarkEngine:
                 return None
             return cv2.cvtColor(image_io.to_bgr(image[y : y + bh, x : x + bw]), cv2.COLOR_BGR2GRAY)
         if frontend == "contrast":
-            return self._residual_response(image, loc, absolute=True)
+            return self._residual_response(image, loc, absolute=True, _fields=_fields)
         if frontend == "tophat":
-            return self._residual_response(image, loc, absolute=False)
+            return self._residual_response(image, loc, absolute=False, _fields=_fields)
         raise ValueError(f"{frontend!r} has no ladder response (binary runs no sweep)")
 
     def _ladder_best(
@@ -570,7 +686,13 @@ class TextMarkEngine:
 
     # ── Mask ────────────────────────────────────────────────────────────
 
-    def extract_mask(self, image: NDArray[Any], loc: TextMarkLocation) -> NDArray[Any]:
+    def extract_mask(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any]:
         """Build a box-sized uint8 mask (255 = watermark glyph) for ``loc``.
 
         Returns just the glyph mask of the located box (shape ``(loc.h, loc.w)``),
@@ -586,24 +708,14 @@ class TextMarkEngine:
         untouched (nothing brighter than its surroundings is masked there).
         """
         c = self.config
-        x, y, bw, bh = loc.bbox
+        _x, _y, bw, bh = loc.bbox
         # A degenerate ROI (a sliver from an extremely wide/short image) cannot hold
         # the mark and would feed cv2's GaussianBlur/morphology a ~1-px-tall array,
         # which can fault native code on some platforms. Skip the cv2 pipeline.
         if bh < 16 or bw < 16:
             return np.zeros((bh, bw), np.uint8)
-        # Normalize the ROI to 3-channel BGR (grayscale / BGRA would break axis=2).
-        roi = image_io.to_bgr(image[y : y + bh, x : x + bw]).astype(np.float32)
-
-        luma = roi.mean(axis=2)
-        sat = roi.max(axis=2) - roi.min(axis=2)
+        luma, sat, local_bg = self._roi_fields(image, loc) if _fields is None else _fields
         grayish = sat < c.max_saturation
-
-        # Local background model: a strong Gaussian blur (sigma ~ box height); the
-        # white top-hat (luma - local_bg) lights up bright thin strokes regardless
-        # of the absolute background level.
-        sigma = max(4.0, bh * 0.4)
-        local_bg = cv2.GaussianBlur(luma, (0, 0), sigmaX=sigma, sigmaY=sigma)
         tophat = luma - local_bg
 
         cand = grayish & (tophat > c.tophat_delta) & (luma > c.logo_min_luma)
@@ -664,8 +776,13 @@ class TextMarkEngine:
             )
             return TextMarkScan(None, None, 0)
         loc = self.locate(image)
-        box = self.extract_mask(image, loc)  # box-sized mask (== old full-frame cropped to bbox)
         _x, _y, bw, bh = loc.bbox
+        shared_fields = (
+            self._roi_fields(image, loc)
+            if bh >= 16 and bw >= 16 and c.detect_frontend in ("tophat", "contrast")
+            else None
+        )
+        box = self.extract_mask(image, loc, _fields=shared_fields)
         coverage = float((box > 0).sum()) / float(max(1, bw * bh))
         base = self.scale_base(image)
         match_box: tuple[int, int, int, int] | None = None
@@ -683,7 +800,7 @@ class TextMarkEngine:
             else:
                 score = None
         else:
-            resp = self._detect_response(image, loc)
+            resp = self._detect_response(image, loc, _fields=shared_fields)
             score, match_box = self._ladder_best(image, loc, response=resp)
             if resp is not None and match_box is not None:
                 x0, y0, x1, y1 = match_box
@@ -702,7 +819,9 @@ class TextMarkEngine:
     def _verdict(self, scan: TextMarkScan, *, provenance: bool) -> TextMarkDetection:
         """Apply the trust-level-dependent tail to a scan, as a fresh result object."""
         c = self.config
-        det = TextMarkDetection(provenance=provenance, template_asset=c.asset_name)
+        det = TextMarkDetection(
+            provenance=provenance, template_asset=c.asset_name, template_name=scan.producer or c.name
+        )
         if scan.loc is None or scan.box is None:
             return det
         det.region = scan.loc.bbox
@@ -714,7 +833,11 @@ class TextMarkEngine:
         det.confidence = scan.score
         # Short-circuit is load-bearing: _rival_margin_ok scores every rival template
         # and logs its own rejection line, so it must stay unevaluated below threshold.
-        det.detected = scan.score >= threshold and self._rival_margin_ok(scan.score, scan.box, scan.base)
+        det.detected = (
+            scan.score >= threshold
+            and self._rival_margin_ok(scan.score, scan.box, scan.base)
+            and self._glyph_detail_ok(scan)
+        )
         logger.debug(
             "%s detect (%s): coverage=%.3f ncc=%.2f thr=%.2f detected=%s",
             c.name,
@@ -725,6 +848,17 @@ class TextMarkEngine:
             det.detected,
         )
         return self._post_gate(det, scan)
+
+    def _glyph_detail_ok(self, scan: TextMarkScan) -> bool:
+        """Whether the match's 2D strokes reach ``min_glyph_detail_ncc`` (see the config)."""
+        if self.config.min_glyph_detail_ncc <= 0.0:
+            return True
+        patch = scan.match_patch
+        silhouette = self._glyph_silhouette()
+        if patch is None or silhouette is None or patch.size == 0:
+            return True
+        template = cv2.resize(silhouette, (patch.shape[1], patch.shape[0]), interpolation=cv2.INTER_AREA)
+        return glyph_detail_ncc(patch, template) >= self.config.min_glyph_detail_ncc
 
     def _post_gate(self, det: TextMarkDetection, scan: TextMarkScan) -> TextMarkDetection:
         """Per-mark demotion applied after the shared threshold, for both trust levels.
@@ -868,7 +1002,9 @@ class TextMarkEngine:
         alpha: NDArray[Any],
         *,
         alpha_floor: float,
-        dilate: int,
+        dilate: int | None,
+        base_dilate: int = 1,
+        grow: bool = True,
     ) -> NDArray[Any] | None:
         """Place an alpha footprint on the detector's winning template box.
 
@@ -876,6 +1012,12 @@ class TextMarkEngine:
         can only partly recover. The winning match already fixes the template's position
         and scale, so engines with a trustworthy alpha asset can reuse that alignment
         for their removal mask instead of running another search.
+
+        ``dilate=None`` selects the default footprint: ``base_dilate`` raised to the
+        size-relative :func:`aligned_halo_radius`. A positive ``dilate`` fixes the
+        halo; :func:`grow_to_glyph_evidence` then adds any adjacent stroke pixels the
+        bundled alpha did not cover, unless ``grow`` is off. ``dilate=0`` returns the
+        bare aligned glyphs.
         """
         if not detection.detected or detection.match_box is None:
             return None
@@ -891,9 +1033,19 @@ class TextMarkEngine:
         aligned = cv2.resize(alpha, (glyph_w, glyph_h), interpolation=cv2.INTER_LINEAR)
         local_mask = np.zeros((loc.h, loc.w), np.uint8)
         local_mask[y0 : y0 + glyph_h, x0 : x0 + glyph_w] = (aligned > alpha_floor).astype(np.uint8) * 255
+        glyphs = local_mask
+        dilate = aligned_halo_radius(glyph_h, base_dilate) if dilate is None else max(0, dilate)
         if dilate > 0:
             kernel = np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)
             local_mask = cv2.dilate(local_mask, kernel)
+        if dilate > 0 and grow:
+            roi = source[loc.y : loc.y + loc.h, loc.x : loc.x + loc.w]
+            local_mask = grow_to_glyph_evidence(
+                cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY),
+                glyphs,
+                local_mask,
+                round(GLYPH_EVIDENCE_REACH_FRAC * glyph_h),
+            )
 
         mask = np.zeros(source.shape[:2], np.uint8)
         mask[loc.y : loc.y + loc.h, loc.x : loc.x + loc.w] = local_mask
@@ -947,7 +1099,21 @@ class TextMarkEngine:
         from remove_ai_watermarks import region_eraser
 
         d = dilate if dilate is not None else max(3, int(0.02 * loc.w))
-        return region_eraser.boxes_to_mask((h, w), [(rx1, ry1, rx2 - rx1, ry2 - ry1)], dilate=d)
+        mask = region_eraser.boxes_to_mask((h, w), [(rx1, ry1, rx2 - rx1, ry2 - ry1)], dilate=d)
+        # The rectangle comes from a thresholded blob or a template box, and either can
+        # stop short of a thin outer stroke: the top bar of Yuanbao's 元 sat just above
+        # it and survived every fill. Grow over strokes the blob itself sampled.
+        reach = round(GLYPH_EVIDENCE_REACH_FRAC * (ry2 - ry1))
+        if reach <= 0:
+            return mask
+        cx0, cy0 = max(0, rx1 - 2 * reach - d), max(0, ry1 - 2 * reach - d)
+        cx1, cy1 = min(w, rx2 + 2 * reach + d), min(h, ry2 + 2 * reach + d)
+        glyphs = np.zeros((h, w), np.uint8)
+        glyphs[loc.y : loc.y + loc.h, loc.x : loc.x + loc.w] = self.extract_mask(image, loc)
+        glyphs[:ry1], glyphs[ry2:], glyphs[:, :rx1], glyphs[:, rx2:] = 0, 0, 0, 0
+        gray = cv2.cvtColor(image[cy0:cy1, cx0:cx1], cv2.COLOR_BGR2GRAY)
+        mask[cy0:cy1, cx0:cx1] = grow_to_glyph_evidence(gray, glyphs[cy0:cy1, cx0:cx1], mask[cy0:cy1, cx0:cx1], reach)
+        return mask
 
 
 class BottomRightAnchoredEngine(TextMarkEngine):

@@ -20,14 +20,14 @@ small worker; the heavy fill (MI-GAN / LaMa) is opt-in and chosen by the caller.
 Entries:
   - ``gemini`` -- Google Gemini / Nano Banana visible watermark (sparkle), bottom-right.
   - ``doubao`` -- ByteDance Doubao "豆包AI生成" text strip, bottom-right.
-  - ``jimeng`` -- ByteDance Jimeng / Dreamina "★ 即梦AI" wordmark, bottom-right.
+  - ``jimeng`` -- ByteDance Jimeng AI "★ 即梦AI" wordmark, bottom-right.
   - ``qwen`` -- Alibaba Cloud Qwen "千问AI生成" text or three-lobe symbol, bottom-right.
   - ``wan`` -- Alibaba Wan logo and "Wan" wordmark, bottom-right.
   - ``kling`` -- Kuaishou Kling AI "可灵AI 3.0/4.0" / "KlingAI 3.0/4.0" strip, bottom-right.
   - ``yuanbao`` -- Tencent Yuanbao "元宝 / AI生成" two-line mark, bottom-right.
   - ``dola`` -- ByteDance Dola "Dola AI" image disclosure, bottom-right.
   - ``workbuddy`` -- Tencent WorkBuddy "AI生成 / WORKBUDDY" disclosure, bottom-right.
-  - ``samsung`` -- Samsung Galaxy AI Italian or Korean disclosure, bottom-left.
+  - ``samsung`` -- Samsung Galaxy AI localized disclosure (it/ko/ru/en/es/fr/ja), bottom-left.
   - ``jimeng_pill`` -- Jimeng-basic "AI生成" pill or solid label, top-left.
   - ``runninghub`` -- RunningHub "RunningHub AI生成" text, top-left (gray front-end).
   - ``baidu`` -- Baidu "百度 AI生成" text + white tag, bottom-right.
@@ -39,6 +39,12 @@ Entries:
   - ``openart`` -- OpenArt "OpenArt" wordmark (bowtie/infinity icon + brand name),
     frame-center; UNCALIBRATED (one confirmed real case, no captured corpus), see
     ``openart_engine.py``.
+  - ``genspark`` -- Genspark sparkle badge and "Genspark" wordmark, frame-center;
+    provisional calibration (see ``genspark_engine.py``).
+  - ``mindvideo`` -- MindVideo AI emblem and "MindVideo AI" wordmark, top-right.
+  - ``higgsfield`` -- Higgsfield AI "HIGGSFIELD AI" wordmark and badge, bottom-right.
+  - ``capcut`` -- CapCut AI "CapCut Ai" wordmark, top-left.
+  - ``jianying`` -- ByteDance Jianying "剪映AI" wordmark, bottom-right.
 """
 
 from __future__ import annotations
@@ -86,9 +92,8 @@ Backend = Literal["auto", "cv2", "migan", "lama"]
 Sensitivity = Literal["auto", "strict"]
 
 # The trust level a mark's detection gate is resolved to (see ``resolve_trust``).
-# ``confirmed`` bypasses the engine's false-positive gate, and that bypass is documented
-# to require evidence naming THIS vendor (see GeminiEngine.detect_watermark's
-# ``trust_provenance`` contract) -- so it is only ever reached from same-product evidence.
+# ``confirmed`` relaxes the mark's detection gate, which requires evidence naming THIS
+# vendor -- so it is only ever reached from same-product evidence.
 # A third ``assumed`` level existed for ``assume_ai`` and went with it (2026-07-19).
 Trust = Literal["strict", "confirmed"]
 
@@ -308,6 +313,9 @@ class KnownMark:
     # False for a weak detector that may be acted on after corroboration but must not
     # itself grant a sibling the relaxed trust level.
     can_corroborate: bool = True
+    # Additional product families whose strict detection also corroborates this mark
+    # (for example Jianying's bottom-right wordmark co-occurring with Jimeng's top-left pill).
+    companion_products: tuple[str, ...] = ()
 
     def features(self, image: NDArray[Any]) -> dict[str, float]:
         """Physical features the mark reports for the arbiter's gate (empty if none)."""
@@ -325,9 +333,8 @@ class KnownMark:
 
         The arbiter's perception stage needs a mark's verdict at BOTH trust levels so it
         can pick per mark without re-detecting. ``provenance`` never changes what a
-        detector computes -- only the threshold it compares against, or (Gemini) whether
-        a false-positive gate demotes the result afterwards -- so the expensive scan is
-        shared. A mark without a ``_detect_both`` adapter falls back to two calls."""
+        detector computes -- only the threshold it compares against -- so the expensive
+        scan is shared. A mark without a ``_detect_both`` adapter falls back to two calls."""
         if self._detect_both is not None:
             return self._detect_both(image)
         return self.detect(image, provenance=False), self.detect(image, provenance=True)
@@ -352,7 +359,7 @@ class KnownMark:
         if not (det.detected or force):
             return Localization(det.detected, det.confidence, det.region, None)
         # Pass the (provenance-aware) detection to the mask builder so it does NOT
-        # re-detect at a different trust level -- a relaxed sparkle must not be
+        # re-detect at a different trust level -- a relaxed mark must not be
         # re-demoted into a None mask (reported-removed-but-unchanged).
         mask = self._mask(image, force=force, detection=det)
         return Localization(det.detected, det.confidence, det.region, mask)
@@ -396,47 +403,19 @@ class KnownMark:
 # so neither confidence nor the brightness gate separates them in the [0.35, 0.5)
 # band. Lowering this gate to recover faint sparkles was evaluated against that
 # band (2026-06-20) and REJECTED for the no-provenance case: it cannot be done
-# without re-admitting the Doubao-text / content false positives. The band below
-# the gate is therefore left to the metadata-confirmed path below.
+# without re-admitting the Doubao-text / content false positives, and metadata does
+# not open that band either (see the note below).
 GEMINI_SPARKLE_TRUST_CONF = 0.5
 _GEMINI_AUTO_MIN_CONF = GEMINI_SPARKLE_TRUST_CONF
 
-# Provenance-confirmed Gemini trust gate. When external metadata already proves the
-# image is a Google generation (C2PA issuer "Google"/"Gemini"), the [gate, 0.5) band
-# that the no-provenance gate leaves out is no longer ambiguous with Doubao text: a
-# Doubao image carries ByteDance provenance, not Google, so it never reaches this
-# relaxed gate. The vendor moving/re-rendering the sparkle (bigger, lighter, shifted
-# north-west) drops a real sparkle into this band, and the fixed-slot detector demotes
-# it -- provenance is exactly the extra evidence that lets us trust it.
-#
-# The gate was originally the engine's own `detected` floor (0.35). Raised to 0.42
-# on 2026-07-18 after measuring what this arm actually admits, because the Doubao
-# argument above -- while correct -- is not the binding constraint. Google C2PA is
-# carried by Imagen, API generations and NotebookLM exports, none of which stamp a
-# visible sparkle at all, so the relaxed gate spends most of its budget on images
-# that never had a mark rather than on moved ones.
-#
-# Measured blind on 954 unique Google-metadata uploads (detector never saw the
-# metadata), hand-labeled against a two-sided control (labeler sensitivity ~88%,
-# specificity 100%). "Additions" = accepted with provenance but not without:
-#
-#   band         precision   95% CI    population
-#   0.35-0.42          13%    5-30%           120
-#   0.42-0.46          35%   19-54%            47
-#   0.46-0.50          27%   14-46%            44
-#   0.50-0.54          40%   20-64%            15
-#
-# Precision is flat above 0.42 and collapses below it, and that bottom band alone is
-# half the arm's volume -- so this is a step, not a gradient, and 0.42 is where it
-# sits. Raising the gate here drops ~16 genuine recoveries to prevent ~104 false
-# fills (6.5:1), cutting false fills from 18.7% to 7.8% of Google-metadata uploads.
-# A false fill is the worse error: it destroys pixels AND makes the caller report a
-# removal that did not happen, while a miss leaves the image untouched.
-#
-# NOTE: even at 0.42 this arm runs at ~33% precision (two false fills per genuine
-# recovery). Whether an arm that inaccurate should exist at all is a product call,
-# not a tuning one -- do not read this constant as "now correct".
-_GEMINI_PROVENANCE_MIN_CONF = 0.42
+# Google metadata does not relax the sparkle gate. A provenance arm used to accept
+# the [0.42, 0.5) band and skip the engine's false-positive gate whenever a Google
+# C2PA issuer was present. Imagen, API generations and NotebookLM exports carry that
+# metadata without ever stamping a sparkle, so the arm measured ~33% precision on 954
+# Google-metadata uploads (2026-07-18) and 1 in 11 on the 2026-12-08 corpus replay,
+# where it erased a play icon and a bokeh highlight and drew sparkle outlines on
+# plain backgrounds. A false fill destroys pixels and reports a removal that did not
+# happen; a missed faint sparkle leaves the image untouched.
 
 # ── Engine adapters (lazy singletons; engines are cv2-only, no model load) ──
 
@@ -464,7 +443,16 @@ _ENGINE_CLASS: dict[str, tuple[str, str]] = {
     "microsoft": ("microsoft_engine", "MicrosoftEngine"),
     "generic_ai_label": ("generic_ai_label_engine", "GenericAiLabelEngine"),
     "openart": ("openart_engine", "OpenArtEngine"),
+    "genspark": ("genspark_engine", "GensparkEngine"),
+    "mindvideo": ("mindvideo_engine", "MindVideoEngine"),
+    "higgsfield": ("higgsfield_engine", "HiggsfieldEngine"),
+    "capcut": ("capcut_engine", "CapCutEngine"),
+    "jianying": ("jianying_engine", "JianyingEngine"),
     "wan": ("wan_engine", "WanEngine"),
+    "meta_ai": ("meta_ai_engine", "MetaAiEngine"),
+    "dreamina": ("dreamina_engine", "DreaminaEngine"),
+    "tiktok_ai": ("tiktok_ai_engine", "TikTokAiEngine"),
+    "vivo_ai": ("vivo_ai_engine", "VivoAiEngine"),
 }
 
 
@@ -556,9 +544,8 @@ def fill_batch(
 # detector on the memory-tight identify host), so detection never builds a mask.
 
 
-def _gemini_wrap(d: Any, *, provenance: bool) -> MarkDetection:
-    gate = _GEMINI_PROVENANCE_MIN_CONF if provenance else _GEMINI_AUTO_MIN_CONF
-    detected = bool(d.detected) and d.confidence >= gate
+def _gemini_wrap(d: Any) -> MarkDetection:
+    detected = bool(d.detected) and d.confidence >= _GEMINI_AUTO_MIN_CONF
     return MarkDetection(
         "gemini",
         "Google Gemini visible watermark (sparkle)",
@@ -570,20 +557,22 @@ def _gemini_wrap(d: Any, *, provenance: bool) -> MarkDetection:
 
 
 def _gemini_detect(image: NDArray[Any], *, provenance: bool = False) -> MarkDetection:
-    return _gemini_wrap(_engine("gemini").detect_watermark(image, trust_provenance=provenance), provenance=provenance)
+    del provenance  # metadata never relaxes the sparkle gate; see the note above
+    return _gemini_wrap(_engine("gemini").detect_watermark(image))
 
 
 def _gemini_detect_both(image: NDArray[Any]) -> tuple[MarkDetection, MarkDetection]:
-    strict, relaxed = _engine("gemini").detect_watermark_both(image)
-    return _gemini_wrap(strict, provenance=False), _gemini_wrap(relaxed, provenance=True)
+    # One scan: metadata never relaxes the sparkle gate, so both verdicts are the same.
+    strict = _gemini_wrap(_engine("gemini").detect_watermark(image))
+    return strict, strict
 
 
 def _gemini_mask(
     image: NDArray[Any], *, force: bool = False, detection: MarkDetection | None = None
 ) -> NDArray[Any] | None:
-    # Reuse the decision's provenance-aware region (skip the strict re-detect that would
-    # otherwise re-demote a relaxed sparkle to None); None region -> footprint_mask
-    # falls back to its own detect-then-force path (direct/--no-detect callers).
+    # Reuse the decision's region rather than detecting again; None region ->
+    # footprint_mask falls back to its own detect-then-force path (direct/--no-detect
+    # callers).
     region = detection.region if (detection is not None and detection.detected) else None
     return _engine("gemini").footprint_mask(image, force=force, region=region)
 
@@ -740,7 +729,7 @@ _REGISTRY: tuple[KnownMark, ...] = (
         "jimeng",
         "Jimeng 即梦AI wordmark",
         "bottom-right",
-        platform="ByteDance Jimeng / Dreamina (visible 即梦AI mark detected)",
+        platform="ByteDance Jimeng AI (visible 即梦AI mark detected)",
         manufacturer="bytedance",
     ),
     _text_mark(
@@ -763,6 +752,7 @@ _REGISTRY: tuple[KnownMark, ...] = (
         "bottom-right",
         platform="Kuaishou Kling AI (visible 可灵AI / KlingAI mark detected)",
         manufacturer="kuaishou",
+        provenance_platform_tokens=("kling",),
     ),
     _text_mark(
         "yuanbao",
@@ -779,6 +769,7 @@ _REGISTRY: tuple[KnownMark, ...] = (
         manufacturer="bytedance",
         label_regime=None,
         provenance_signals=(),
+        provenance_platform_tokens=("dola",),
     ),
     _text_mark(
         "workbuddy",
@@ -795,7 +786,7 @@ _REGISTRY: tuple[KnownMark, ...] = (
         manufacturer="samsung",
         label_regime=None,
         provenance_signals=("samsung_genai",),
-        platform="Samsung Galaxy AI (visible 'Contenuti generati dall'AI' mark detected)",
+        platform="Samsung Galaxy AI (visible AI content mark detected)",
     ),
     _text_mark(
         "runninghub",
@@ -883,6 +874,91 @@ _REGISTRY: tuple[KnownMark, ...] = (
         label_regime=None,
         provenance_signals=(),
     ),
+    _text_mark(
+        "genspark",
+        "Genspark badge and wordmark",
+        "frame-center",
+        platform="Genspark (visible Genspark mark detected)",
+        manufacturer="genspark",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    _text_mark(
+        "mindvideo",
+        "MindVideo AI badge and wordmark",
+        "top-right",
+        platform="MindVideo AI (visible MindVideo AI mark detected)",
+        manufacturer="mindvideo",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    _text_mark(
+        "higgsfield",
+        "Higgsfield AI wordmark and badge",
+        "bottom-right",
+        platform="Higgsfield AI (visible HIGGSFIELD AI mark detected)",
+        manufacturer="higgsfield",
+        label_regime=None,
+        provenance_signals=("hf_job",),
+    ),
+    _text_mark(
+        "capcut",
+        "CapCut AI wordmark",
+        "top-left",
+        platform="CapCut AI (visible CapCut AI mark detected)",
+        manufacturer="bytedance",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    _text_mark(
+        "jianying",
+        "Jianying 剪映AI wordmark",
+        "bottom-right",
+        platform="ByteDance Jianying (visible 剪映AI mark detected)",
+        manufacturer="bytedance",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    _text_mark(
+        "meta_ai",
+        "Meta AI wordmark",
+        "bottom-right",
+        platform="Meta AI (visible Meta AI mark detected)",
+        manufacturer="meta",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    # Dreamina is ByteDance's international Jimeng; its badge and wordmark are one row.
+    _text_mark(
+        "dreamina",
+        "Dreamina AI badge",
+        "top-left",
+        platform="ByteDance Dreamina (visible Dreamina AI badge detected)",
+        manufacturer="bytedance",
+        label_regime=None,
+        provenance_signals=(),
+        provenance_platform_tokens=("dreamina",),
+    ),
+    # The pill is attributable only above every measured positive; TikTok C2PA relaxes it.
+    _text_mark(
+        "tiktok_ai",
+        "TikTok AI-generated pill",
+        "bottom-left",
+        platform="TikTok (visible AI-generated pill detected)",
+        manufacturer="bytedance",
+        label_regime=None,
+        provenance_signals=(),
+        provenance_platform_tokens=("tiktok",),
+    ),
+    # vivo Albums' AI-edit badge; vivo's TC260 producer or platform relaxes it.
+    _text_mark(
+        "vivo_ai",
+        "vivo AI badge",
+        "top-right",
+        platform="vivo (visible AI badge detected)",
+        manufacturer="vivo",
+        provenance_platform_tokens=("vivo",),
+    ),
     # Same product as the Jimeng wordmark, so a strict wordmark relaxes it (LiblibAI's
     # wordmark and pill share a product the same way).
     KnownMark(
@@ -901,12 +977,16 @@ _REGISTRY: tuple[KnownMark, ...] = (
         _pill_features,
         _detect_both=_pill_detect_both,
         can_corroborate=False,
+        companion_products=("jianying",),
     ),
 )
 
 # Product family per mark, derived from the registry rows so registering a mark is one
 # edit. See KnownMark.product for why Doubao and Jimeng must not cross-relax.
 _PRODUCT_OF: dict[str, str] = {m.key: m.product for m in _REGISTRY}
+_COMPANION_PRODUCTS_OF: dict[str, frozenset[str]] = {
+    m.key: frozenset({m.product, *m.companion_products}) for m in _REGISTRY
+}
 
 # Weak pill detectors cannot vouch for sibling marks. Letting the Jimeng pill do so
 # produced a closed false-positive loop: a clean-image pill fire relaxed the wordmark,
@@ -958,6 +1038,12 @@ def detect_marks(
     ]
 
 
+_PILL_COMPANION_PRODUCTS: frozenset[str] = _COMPANION_PRODUCTS_OF["jimeng_pill"]
+_PILL_COMPANION_KEYS: frozenset[str] = frozenset(
+    m.key for m in _REGISTRY if m.product in _PILL_COMPANION_PRODUCTS and m.can_corroborate
+)
+
+
 def resolve_trust(
     key: str,
     *,
@@ -969,16 +1055,17 @@ def resolve_trust(
 
     The single place that turns the ``sensitivity`` policy + evidence into a per-mark
     level (which the engines consume as ``provenance = level != "strict"``). ``strict``
-    never relaxes. A mark is ``confirmed`` only on same-product evidence -- metadata
-    naming any mark of that product, or a confidently strict-detected sibling
-    (``_PRODUCT_OF``, minus the marks too weak to vouch,
-    :data:`_CANNOT_CORROBORATE`). Without that evidence a mark stays ``strict``: there is
-    no path that relaxes a gate on anything less than same-product evidence."""
+    never relaxes. A mark is ``confirmed`` only on same-product or declared companion
+    evidence -- metadata naming any mark of that product, or a confidently
+    strict-detected sibling (:data:`_COMPANION_PRODUCTS_OF`, minus the marks too weak
+    to vouch, :data:`_CANNOT_CORROBORATE`). Without that evidence a mark stays
+    ``strict``."""
     if sensitivity == "strict":
         return "strict"
     product = _PRODUCT_OF[key]
+    accepted = _COMPANION_PRODUCTS_OF.get(key) or frozenset({product})
     confirmed = _provenance_confirms_product(product, provenance) or any(
-        _PRODUCT_OF[k] == product for k in strict_keys if k != key and k not in _CANNOT_CORROBORATE
+        _PRODUCT_OF[k] in accepted for k in strict_keys if k != key and k not in _CANNOT_CORROBORATE
     )
     return "confirmed" if confirmed else "strict"
 
@@ -992,7 +1079,9 @@ def tc260_producer_mark(code: str) -> KnownMark | None:
 def _pill_suppressors() -> set[str]:
     """Other products from the pill's manufacturer whose detection vetoes it."""
     pill = get_mark("jimeng_pill")
-    return {m.key for m in _REGISTRY if m.manufacturer == pill.manufacturer and m.product != pill.product}
+    return {
+        m.key for m in _REGISTRY if m.manufacturer == pill.manufacturer and m.product not in _PILL_COMPANION_PRODUCTS
+    }
 
 
 def _keep_pill(
@@ -1008,16 +1097,17 @@ def _keep_pill(
     in). The pill detector is weak and metadata/intent confirms the platform, not pill
     presence, so a naive confirmation-OR gate over-fires on textured ceilings and walls
     that the fill visibly smears. Arms:
-      * bottom-right "★ 即梦AI" wordmark fired -> ~94% precise, and it survives
-        metadata-STRIPPED images: remove the pill unrestricted;
+      * bottom-right "★ 即梦AI" or "剪映AI" wordmark fired -> high-precision companion
+        detection that survives metadata-STRIPPED images: remove the pill unrestricted;
       * TC260 metadata confirms Jimeng (``"jimeng" in provenance``, no wordmark) -> remove ONLY when the
         solid label template verifies the text, or when the weaker outline's top-left
         footprint is flat enough for an invisible fill (``footprint_flat``). Real
         flat-scene pills are cleaned while damaging textured false fires are left.
-    A Doubao image is TC260 too but is not Jimeng-basic, so its mark suppresses the
-    pill. The independently attributed LiblibAI pill also wins over the generic
-    ``AI生成`` label shape. Marks from other TC260 manufacturers are unrelated and do
-    not participate in this ByteDance-family decision.
+    Doubao, Dola, and international CapCut marks are ByteDance products that do not
+    co-stamp the Chinese top-left ``AI生成`` pill, so their detection suppresses it. The
+    independently attributed LiblibAI pill also wins over the generic ``AI生成`` label
+    shape. Marks from other TC260 manufacturers are unrelated and do not participate in
+    this ByteDance-family decision.
     No confirmation at all -> never remove (blocks false fires on non-Jimeng content).
 
     The suppressor set is derived from the manufacturer and product fields rather than
@@ -1025,7 +1115,7 @@ def _keep_pill(
     manufacturer cannot enable or veto this ByteDance-specific arm."""
     if "liblib_pill" in keys or _pill_suppressors() & keys:
         return False
-    if "jimeng" in keys:
+    if _PILL_COMPANION_KEYS & keys:
         return True
     if "jimeng" in provenance:
         return footprint_flat or verified_label
@@ -1100,7 +1190,46 @@ def decide(candidates: list[Candidate], context: Context) -> list[Decision]:
             verified_label=verified_label,
         ):
             fired = [d for d in fired if d.candidate.key != "jimeng_pill"]
-    return fired
+    return _one_mark_per_region(fired, context.provenance)
+
+
+def _decision_detection(decision: Decision) -> MarkDetection | None:
+    """The detection a decision acts on: relaxed when trust relaxed it, else strict."""
+    c = decision.candidate
+    return c.relaxed_detection if decision.relax else c.strict_detection
+
+
+def _decision_region(decision: Decision) -> Region | None:
+    det = _decision_detection(decision)
+    return det.region if det is not None else None
+
+
+def _one_mark_per_region(fired: list[Decision], provenance: frozenset[str]) -> list[Decision]:
+    """Keep one decision per physical label when accepted matches overlap.
+
+    Two vendors' templates can both accept the same pixels: Doubao's ``豆包AI生成``
+    matched the ``AI生成`` line of a WorkBuddy label. Removing both was not
+    redundant but harmful, because the first fill erased half the label and the
+    second mark then failed to re-localize, leaving ``WORKBUDDY`` behind. The
+    metadata-confirmed vendor wins, then the stronger match.
+    """
+    if len(fired) < 2:
+        return fired
+
+    def rank(d: Decision) -> tuple[bool, float]:
+        det = _decision_detection(d)
+        return d.candidate.key in provenance, det.confidence if det is not None else 0.0
+
+    kept: list[Decision] = []
+    for d in sorted(fired, key=rank, reverse=True):
+        region = _decision_region(d)
+        if region is not None and any(
+            (other := _decision_region(k)) is not None and _regions_overlap(region, other) for k in kept
+        ):
+            continue
+        kept.append(d)
+    kept_ids = {id(d) for d in kept}
+    return [d for d in fired if id(d) in kept_ids]
 
 
 def _mask_bbox(mask: NDArray[Any]) -> Region | None:
@@ -1161,7 +1290,7 @@ def remove_auto_marks_detailed(
         mark = get_mark(d.candidate.key)
         cached_detection = None
         if not removals:
-            cached_detection = d.candidate.relaxed_detection if d.relax else d.candidate.strict_detection
+            cached_detection = _decision_detection(d)
         localization = mark.localize(
             result,
             provenance=d.relax,

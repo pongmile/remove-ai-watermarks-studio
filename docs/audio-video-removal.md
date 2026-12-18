@@ -39,8 +39,8 @@ Exact Suno and Suno Studio creation comments are supported as unsigned
 `audio_generator` declarations when ffprobe is installed. The parser requires
 a valid complete timestamp and, outside Studio, a canonical UUID. Audio-only
 ISOBMFF comments are blanked without moving media offsets. Other supported
-audio containers use stream-copy removal, which drops container tags and
-chapters, including ordinary ones. Attached cover images are allowed;
+audio containers use stream-copy removal, which keeps ordinary
+tags and chapters unless `--remove-all` is passed. Attached cover images are allowed;
 a comment on an audio/video clip does not attribute its video pixels.
 
 Suno C2PA credentials, an embedded fingerprint declaration, and a waveform
@@ -57,6 +57,15 @@ Perth response on native music therefore does not identify the provider's
 scheme. Discovery windows are not whole-song negatives, and the runtime's
 source-positive/saved-output-negative gate remains specific to that public
 model. Do not select a production-provider remover from this response alone.
+
+| Generator | Metadata / C2PA identification | Waveform watermark & verifier status | `remove_audio_all(..., include_invisible=True)` (`Auto`) | Explicit `vendor="..."` (including metadata-stripped audio) |
+| --- | --- | --- | --- | --- |
+| Google (Lyria, NotebookLM, Gemini audio) | Signed Google C2PA / `synthid_watermark` (`resolved_vendor="google"`) | Proprietary SynthID audio; no public local detector; 44.1 kHz 3-codebook DAC (`preserve_hf_hz=14000.0`, chunked above 30 s) certified `not_detected` on remote Gemini/SynthID oracles across video-extracted `.mp3` and full-length standalone songs | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="google"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
+| Producer.ai (Google Labs / Lyria) | Signed `Producer.ai` C2PA (`issuer="Producer.ai"`, `claim_generator="producer_ai"`, `resolved_vendor="producer"`) | First-party Google SynthID waveform watermark (`0:00-3:00` positive on `gemini-web` even after C2PA stripping); chunked 44.1 kHz 3-codebook DAC certified `not_detected` on `gemini-web` | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="producer"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
+| ElevenLabs | Signed `Eleven Labs` C2PA (`resolved_vendor="elevenlabs"`) | Proprietary waveform mark; no local public weights; DAC / EnCodec / combined certified `is_detected: false` via `elevenlabs-api` | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="elevenlabs"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
+| Meta AI (Muse Video 1 audio) | Pre-strip metadata asserts AI creation and names Meta, including the `Meta Media Foundation` signer | Meta's verifier reported separate audio matches on both controls and `NOT_FOUND` on both final DAC muxes in the [native-video checks](non-synthid-video.md#native-meta-and-bytedance-video-checks) | Automatic audio processing can select DAC for the Meta cohort | `vendor="meta"` allows resynthesis and reports proprietary signals as unverified locally |
+| Suno | Signed `Suno Inc` C2PA + unsigned `audio_generator` creation comments (`resolved_vendor="suno"`) | `suno.com/suno-credentials` verifies C2PA only; no public or oracle waveform verifier | Strips C2PA/comments losslessly and preserves audio (`regenerated=False`, `waveform_action="preserved"`, `removal_outcome="preserved"`) unless a public decoder fires or `allow_unverified=True` | `vendor="suno"` regenerates via 44.1 kHz DAC (`removal_outcome="regenerated_unverified"`) |
+| Udio | Signed `Udio` C2PA / creator tags (`resolved_vendor="udio"`) | No public or oracle waveform verifier | Strips metadata losslessly and preserves audio (`regenerated=False`, `waveform_action="preserved"`, `removal_outcome="preserved"`) unless a public decoder fires or `allow_unverified=True` | `vendor="udio"` regenerates via 44.1 kHz DAC (`removal_outcome="regenerated_unverified"`) |
 
 ### Native-clock AudioSeal compatibility
 
@@ -409,83 +418,36 @@ The `audio identify`, `audio metadata`, `audio invisible`, `audio all`, and
 `audio batch` commands implement the optional audio runtime. `audio` provides
 streaming spectral processing, `audio-detect` adds the pinned open AudioSeal
 verifier, and `audio-wavmark` adds the public WavMark verifier. Select
-`--scheme auto`, `audioseal`, `wavmark`, `perth`, `silentcipher`,
-`silentcipher16`, or `all`; `--scheme auto` scans installed production-ready
-decoders (`audioseal`, `wavmark`, `perth`) and adapts candidate profiles to the
-detected scheme(s), whereas a missing explicitly requested decoder prevents a
-complete negative. `audio-codec` adds pinned EnCodec resynthesis (using stereo
-Mid/Side coding on 2-channel audio to preserve inter-channel spatial image).
-Default `--method auto` tries spectral then combined for AudioSeal and Perth v1,
-neural then combined for WavMark and both experimental SilentCipher receivers,
-and combined when multiple schemes require joint removal. Explicit `spectral`,
-`encodec`, or `combined` fixes one profile. The default publishes `.wav`,
-`.flac`, `.mp3`, `.m4a`, `.ogg`, or `.opus` only after a positive source and
-fully negative saved output (re-decoded from the delivered file, including post-encode
-lossy verification and Opus 48 kHz rate adaptation). Explicit force can write an
-unverified or resistant candidate, with that outcome preserved in the report.
-Native channels, rate (48 kHz for Opus), and sample-frame count (within codec
-priming bounds on lossy containers) are checked. Fidelity is measured on the
-delivered file. Whole-clip verification uses segmented `<= 30 s` windows on long
-inputs; window-only discovery negatives cannot certify the whole clip.
+`--scheme auto`, `audioseal`, `wavmark`, `perth`, `silentcipher`, or `all`;
+`--scheme auto` scans installed production-ready decoders (`audioseal`,
+`wavmark`, `perth`) and adapts candidate profiles to the detected scheme(s),
+whereas a missing explicitly requested decoder prevents a complete negative.
+`audio-codec` adds pinned EnCodec (using stereo Mid/Side coding on 2-channel
+audio), 44.1 kHz DAC (`--method dac`, default `preserve_hf_hz=14000.0` on
+`>= 44.1 kHz` tracks), and 44.1 kHz multi-scale SNAC (`--method snac`) neural
+resynthesis. Default `--method auto` tries spectral then combined for AudioSeal
+and Perth v1, neural then combined for WavMark and SilentCipher-44k, routes
+wideband AI audio cohorts (ElevenLabs, Producer.ai, Google SynthID, Suno, Udio, etc.) to
+`dac`, and uses combined when multiple schemes require joint removal. Explicit
+`spectral`, `encodec`, `combined`, `dac`, or `snac` fixes one profile. The
+default publishes `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.oga`, `.opus`,
+`.aac`, or `.mka` only after a positive source and fully negative saved output
+(re-decoded from the delivered file, including post-encode lossy verification
+and Opus 48 kHz rate adaptation). Explicit force can write an unverified or
+resistant candidate, with that outcome preserved in the report. Native channels,
+rate (48 kHz for Opus), and sample-frame count (within codec priming bounds on
+lossy containers) are checked. Fidelity is measured on the delivered file.
+Whole-clip verification uses segmented `<= 30 s` windows on long inputs;
+window-only discovery negatives cannot certify the whole clip.
 
-Explicit `--method bigvgan` adds the pinned experimental full-track mel-vocoder
-through `audio-vocoder`. It uses raw mid/side for stereo and the original rational
-sample grid; mono/stereo, 30-second and sample-value bounds apply. CPU/MPS/CUDA
-are explicitly selected through `--vocoder-device`, without fallback or chunking.
-It is excluded from auto selection and uses the same local source/saved-output
-decoder gates. See the [research roadmap](media-removal-roadmap.md) for separately
-recorded provider observations; those are not a built-in SynthID verifier.
-
-Explicit `--method mimi` uses the separate experimental pinned CPU FP32 codec
-with its default 32 quantizers from `audio-codec`. Its full-track mono/stereo
-route shares the native rational sample grid and bitexact WAV writer. The model
-owns decoder-excess prefix selection; no external padding, normalization,
-alignment or clipping is added. Auto selection excludes it, and native output
-rate does not undo the internal 24 kHz bandwidth limit. Local independent Perth
-examples became negative, but one short example failed the frozen relative
-voice guard; provider and general fidelity qualification remain separate.
-
-On a later complete long native generation, EnCodec 6 was negative over the
-whole file but remained positive in individual windows. The detector therefore
-reported a positive overall result. Mimi passed complete full-file and window
-verification on the marked file, with exact recognized words, both-reference
-speaker consistency and full-duration timing. Its processed clean twin failed
-exact transcript agreement, so general paired qualification still failed.
-The exact marked Mimi file also passed verified public WAV and selected-track
-MOV delivery. A separate AAC MP4 experiment passed fresh quality and complete
-Perth checks on the actual final decoded track, preserving native count/start,
-priming/tail interpretation and untouched stream packets. These are scoped
-local Perth results on one native Chatterbox Nano file. They establish neither
-hosted Resemble compatibility nor Google SynthID removal; short speaker
-embeddings and ASR agreement are measured guards, not identity or listening
-certificates.
-
-Explicit `--method focalcodec` uses the separate experimental pinned CPU FP32
-continuous 6-layer WavLM feature-to-Vocos resynthesizer from `audio-codec`
-(`lucadellalib/focalcodec_50hz@d6d6d9524e52155c85193c2c3b8da1cf8842f019`,
-matching upstream `v0.0.1` `cad8bf81d70875f756770449c34909d8b0951642` under
-Apache-2.0). It operates on an internal 16 kHz grid (`8 kHz` ceiling) with
-symmetric `(40, 40)` WavLM boundary context, raw mid/side stereo, exact native
-sample counts, and bitexact WAV serialization, while bypassing binary spherical
-quantization. Synthetic impulse and bandlimited burst probes showed that Vocos
-ISTFT synthesis introduces a small consistent group delay (around `+2.38 ms`)
-while randomizing carrier waveform phase. Measured with a calibrated
-phase-invariant log-mel onset-flux and modulation-envelope timing observer,
-FocalCodec passed complete paired clean and marked checks on that first long
-native Chatterbox Nano generation across WAV, selected-track PCM MOV, and lossy
-AAC MP4 (negative full-file and quarter-second Perth windows, exact words,
-speaker cosine `>= 0.98` against both source references, bounded loudness/RMS
-change, zero clipping, full-duration timing within `10 ms`, and untouched
-non-target container packets). On a second held-out native speech generation,
-FocalCodec preserved an atypical phrase (`"a wind shelf"`) where Mimi
-regularized `"wind"` to `"wooden"` and failed Perth after AAC MP4 encoding,
-whereas FocalCodec's Vocos STFT synthesis cross-reacted with Perth in a pause
-interval (`[4.0s, 5.0s]`), including on the unwatermarked clean twin. Both
-explicit experimental codecs therefore remain excluded from `auto` and gated by
-mandatory saved-output verification. Both `--method focalcodec` and
-`--method dac` process tracks up to `30 s` in a single pass and stream tracks
-longer than `30 s` across `20 s` windows with `2 s` raised-cosine crossfades
-while preserving the exact native sample-frame count.
+Both `--method dac` and `--method snac` process tracks up to `30 s` in a single
+pass and stream tracks longer than `30 s` across `20 s` windows with `2 s`
+raised-cosine crossfades while preserving the exact native sample-frame count.
+Earlier experimental prototypes (`bigvgan`, `mimi`, `focalcodec`, and the
+terminated `silentcipher16` candidate) were retired in `v0.73.0` after 44.1 kHz
+DAC and SNAC outperformed them across quality and live SynthID oracle checks;
+their historical benchmark records remain in
+[the evidence log](media-removal-evidence-log.md).
 
 ### Local exploratory study, 2026-11-09
 
@@ -537,10 +499,10 @@ window. This supports a bounded fallback, not a universal success claim.
 ### Native SynthID audio check
 
 A frozen four-file package contains an extracted Veo audio source, its PCM16
-control, a clean system voice, and a combined-processing candidate. The personal
-and Lorsey Gemini slots detected SynthID in both source controls and the candidate,
+control, a clean system voice, and a combined-processing candidate. Slots A
+and B detected SynthID in both source controls and the candidate,
 while the clean voice was negative. Thus this candidate did not remove that native
-mark. Veedma's control request stalled; Veryfi's control response was ambiguous.
+mark. Slot C's control request stalled; slot D's control response was ambiguous.
 Their remaining candidate rows were left unsubmitted. The anonymous detector
 requested sign-in; the existing authenticated Chrome route returned a service
 error on the source. These are indeterminate results, not negatives, and remain
@@ -589,7 +551,11 @@ and `.mp3` delivery, stereo, 31-second segmented `whole_segments` verification,
 36-frame `VideoSeal 1.0` via `auto` -> `vae` at `512x288`, `PSNR 32.46 dB`,
 `SSIM 0.9701`; and unified 4-layer `video_all_4layer` cleaning TC260 `AIGC`
 metadata, visible Kling corner mark, `VideoSeal 1.0` 256-bit pixel mark, and
-`AudioSeal` AAC audio in one pipeline).
+`AudioSeal` AAC audio in one pipeline). In addition, `--provider-matrix` runs
+`run_provider_mode_matrix` across three delivery modes (`video_and_audio`,
+`video_only`, and `audio_only`) over both intact-metadata (`auto`) and
+metadata-stripped (`--profile` / `--vendor`) real provider carriers, all nine
+audio output formats, and clean byte-identical controls.
 
 ### Google Gemini SynthID audio and native-resolution video oracle tranches (2026-11-14 to 2026-11-16)
 
@@ -614,8 +580,7 @@ multi-window and full-audiovisual evaluation on `google-gemini-omni-flash-api`
   `descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4`, raw M/S stereo
   with stem RMS preservation) returned explicit `not_detected` verdicts across
   all **4/4** source-positive native audio tracks (`veo-flow` bitexact WAV,
-  192 kbps AAC-decoded WAV, and muxed MP4; `veo-lite`; `spaces-01` after quota
-  reset; and held-out `google-gemini-omni-flash-api`, whose matched source WAV
+  192 kbps AAC-decoded WAV, and muxed MP4; `veo-lite`; `spaces-01`; and held-out `google-gemini-omni-flash-api`, whose matched source WAV
   control returned `detected`) while preserving full `22.05 kHz` stereo bandwidth.
   On held-out `veo-3-1` isolated audio WAVs, Gemini returned a generic Google-AI
   origin sentence on the source WAV and stalled in `Connecting toVerify AI` on
@@ -627,7 +592,7 @@ multi-window and full-audiovisual evaluation on `google-gemini-omni-flash-api`
   `lite-003` (`detected` with temporal stabilization; unstabilized row `refused`
   at the video quota limit), leaving the shipped 2D VAE default pinned at
   `512 @ 12 fps`. On an NVIDIA H100 CUDA GPU, 3D causal diffusion via
-  `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` (`--profile wan21-synthid-experimental`,
+  `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` (`--profile wan21-synthid`,
   `strength=0.38`, using `chunk_frames=193` and `overlap_frames=17` raised-cosine
   blending for clips exceeding 193 frames) returned explicit `not_detected`
   verdicts across all **6/6** silent native `1280x720 @ 24 fps` video deliveries
@@ -636,7 +601,13 @@ multi-window and full-audiovisual evaluation on `google-gemini-omni-flash-api`
   240-frame `google-gemini-omni-flash-api`; and `35.00 dB PSNR`, `TRR 0.9035` on
   96-frame `veo-3-1`) and **2/2** combined full-audiovisual MP4 deliveries
   (`Wan 2.1` 720p video + `DAC` 44.1 kHz 192 kbps AAC audio on both
-  `google-gemini-omni-flash-api` and `veo-3-1`). These remain exact-file oracle
+  `google-gemini-omni-flash-api` and `veo-3-1`). On 2026-12-10, Apple Silicon MPS
+  optimization (query-chunked attention `1024`, FP16 `256/192`-tiled VAE, `17/5`
+  MPS windowing, and CIE Lab low-frequency color anchoring on all outputs) and
+  threshold calibration lowered the shipped `wan21-synthid` default to
+  `strength=0.20` (`35.30 dB PSNR` across the full 96-frame 8-window `veo-3-1`
+  visual track, verified `not_detected` on Google Gemini Verify AI and recorded
+  in `data/evaluations/video-wan-oracle.csv`). These remain exact-file oracle
   observations rather than a universal per-file guarantee.
 
 ### Protocol for extending coverage
@@ -673,16 +644,15 @@ disclosure marks remains outside [the project boundary](legal-and-safety.md).
 Filters and resynthesis can alter speech timbre, music, or fine visual detail;
 quality and synchronization must accompany a detector result.
 
-By default, visual video paths copy audio unchanged unless `--audio-invisible`
-(`include_audio_invisible=True` on `remove_video_all` / `remove_video_batch`) is
-enabled. `video audio` processes one selected track by default, or every
-watermarked audio stream when `--all-streams` (`remove_video_audio_all_streams`)
-is passed; it saves float PCM in MKV/MOV or lossy AAC in MP4 (target 192 kbps),
+Visible and metadata-only video paths copy audio unchanged unless `--audio-invisible`
+is passed, whereas SynthID invisible video paths (`video invisible`, `video all --invisible`, `video batch --invisible`, and multimodal `all` / `batch`) automatically enable `"auto"` audio cleaning (routing SynthID runs to 44.1 kHz DAC when `[video,diffusion]` is installed; pass `--no-audio-invisible` to opt out). `video audio` inspects all audio tracks and cleans every watermarked
+audio stream by default (`remove_video_audio_all_streams`), or restricts
+processing to one or more tracks via repeatable `--stream N`; it saves float PCM in MKV/MOV/AVI, lossy AAC in MP4/M4V/FLV (target 192 kbps), or Opus in WebM (target 192 kbps),
 and copies all non-target streams unchanged. Publication checks untouched
 streams' encoded packet hashes, timestamps, and audio priming/tail trimming,
 each cleaned audio track's continuous timeline, sample-frame count and offset,
-and fresh decoder readings after the final mux. Single-track `video audio`
-without `--all-streams` does not certify or remove marks on uninspected sibling
+and fresh decoder readings after the final mux. Single-track `video audio --stream N`
+does not certify or remove marks on uninspected sibling
 audio tracks. Unsupported muxes and discontinuous source audio are rejected
 without padding or truncating samples. Fidelity and detector readings cover the
 actual decoded final output. Uncompressed audio can substantially increase

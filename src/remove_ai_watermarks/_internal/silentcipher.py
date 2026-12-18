@@ -55,6 +55,11 @@ class SilentCipherReading:
     def detected(self) -> bool:
         return self.payload is not None
 
+    @property
+    def assessable(self) -> bool:
+        """Every reading of this receiver is evidence, positive or negative."""
+        return True
+
 
 class ModelCheckError(RuntimeError):
     """Invalid model numerics or framing must remain unverified."""
@@ -94,6 +99,12 @@ def load_model(device: str | None = None) -> DecoderModel:
     if not is_available():
         raise ImportError("SilentCipher requires remove-ai-watermarks[audio-silentcipher]")
     return load_decoder(_download_files(), "44_1_khz/73999_iteration/dec_m_0.ckpt", device)
+
+
+def clear_model_cache() -> None:
+    """Release cached SilentCipher decoders."""
+    with MODEL_LOCK:
+        load_model.cache_clear()
 
 
 def load_decoder(

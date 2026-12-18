@@ -43,6 +43,64 @@ def _compose(w: int, h: int, bg: float | tuple[int, int, int] = 100.0):
     return wm, amap > 0.2
 
 
+def _ringed_mark(w: int, h: int, *, bg: float, ring: float, glyph: float):
+    """The wordmark over a flat ``bg`` with a 4-px ``ring`` (dark stroke or light glow).
+
+    Returns ``(image_uint8, ring_mask)`` with the ring mask in full-frame coordinates.
+    """
+    at = _alpha_template()
+    assert at is not None
+    gw, gh = int(_ALPHA_WIDTH_FRAC * w), int(_ALPHA_HEIGHT_FRAC * w)
+    margin = int(0.015 * w)
+    ax, ay = w - margin - gw, h - margin - gh
+    resized = cv2.resize(at, (gw, gh))
+    core = (resized > 0.15).astype(np.uint8)
+    dilated = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    ring_mask = (dilated > 0) & (core == 0)
+    roi = np.full((gh, gw, 3), bg, np.float32)
+    roi[ring_mask] = ring
+    a3 = resized[:, :, None]
+    image = np.full((h, w, 3), bg, np.uint8)
+    image[ay : ay + gh, ax : ax + gw] = (a3 * glyph + (1.0 - a3) * roi).clip(0, 255).astype(np.uint8)
+    full = np.zeros((h, w), dtype=bool)
+    full[ay : ay + gh, ax : ax + gw] = ring_mask
+    return image, full
+
+
+def _lama_cached() -> bool:
+    from remove_ai_watermarks import region_eraser
+
+    if not region_eraser.lama_available():
+        return False
+    from huggingface_hub import try_to_load_from_cache
+
+    return isinstance(try_to_load_from_cache(region_eraser._LAMA_REPO, region_eraser._LAMA_FILE), str)
+
+
+def _glyph_outline_ncc(reference, image) -> float:
+    """Correlation of ``image`` edges with the outline of the glyphs detected in ``reference``.
+
+    The detector cannot see outlines left after a fill, because its glyph template is
+    solid; this measures them directly against the aligned glyph boundary.
+    """
+    from remove_ai_watermarks import _text_mark_engine
+
+    engine = DoubaoEngine()
+    det = engine.detect(reference)
+    alpha = _text_mark_engine.load_alpha_template(_CONFIG.asset_name)
+    glyphs = engine._aligned_alpha_mask(reference, det, alpha, alpha_floor=0.05, dilate=0)
+    assert glyphs is not None
+    ys, xs = np.nonzero(glyphs)
+    y0, y1, x0, x1 = ys.min() - 8, ys.max() + 9, xs.min() - 8, xs.max() + 9
+    outline = cv2.morphologyEx(glyphs, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))[y0:y1, x0:x1]
+    outline = cv2.GaussianBlur(outline.astype(np.float32), (0, 0), 1.5)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)[y0:y1, x0:x1]
+    edges = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    edges = cv2.GaussianBlur(edges, (0, 0), 1.5)
+    a, b = edges - edges.mean(), outline - outline.mean()
+    return float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()))
+
+
 class TestLocate:
     def test_box_anchored_bottom_right(self):
         eng = DoubaoEngine()
@@ -157,8 +215,10 @@ class TestRealSample:
         assert not mask[-1].any()
         assert not mask[:, -1].any()
         ys, xs = np.where(mask > 0)
-        bounding_area = (int(xs.max()) - int(xs.min()) + 1) * (int(ys.max()) - int(ys.min()) + 1)
-        assert np.count_nonzero(mask) < 0.65 * bounding_area
+        box_w, box_h = int(xs.max()) - int(xs.min()) + 1, int(ys.max()) - int(ys.min()) + 1
+        assert box_w < 360
+        assert box_h < 100
+        assert np.count_nonzero(mask) < 0.85 * box_w * box_h
 
 
 # ── Alpha asset + footprint mask + localize -> fill removal ─────────
@@ -208,6 +268,138 @@ class TestFootprintMaskAndRemoval:
         out, _ = registry.get_mark("doubao").remove(wm, backend="cv2")
         assert DoubaoEngine().detect(out).confidence < before.confidence
         assert np.array_equal(out[: h // 2, : w // 2], wm[: h // 2, : w // 2])
+
+    def test_footprint_expands_over_dark_outline_stroke_without_growing_plain_glyphs(self):
+        """A dark border stroke around single-line Doubao glyphs is masked and filled,
+        while un-outlined white glyphs keep the smaller halo footprint."""
+        w = h = _ALPHA_NATIVE_WIDTH
+        outlined_u8, stroke_full = _ringed_mark(w, h, bg=214.0, ring=168.0, glyph=242.0)
+
+        plain_u8, _ = _compose(w, h, bg=214.0)
+        eng = DoubaoEngine()
+        plain_mask = eng.footprint_mask(plain_u8)
+        outlined_mask = eng.footprint_mask(outlined_u8)
+        assert plain_mask is not None
+        assert outlined_mask is not None
+        assert np.count_nonzero(outlined_mask) > int(np.count_nonzero(plain_mask) * 1.2)
+        assert float(np.mean(outlined_mask[stroke_full] > 0)) >= 0.85
+
+        cleaned, region = registry.get_mark("doubao").remove(outlined_u8, backend="cv2")
+        assert region is not None
+        assert not eng.detect(cleaned).detected
+        # Dark stroke residual must be lifted back near the 214 background level.
+        assert float(np.median(cleaned[stroke_full])) >= 205.0
+
+    def test_footprint_expands_over_light_halo_on_dark_background(self):
+        """A light glow around white Doubao glyphs on a black corner is masked too.
+
+        A glow left outside the mask hands the fill bright edges to extend, so a
+        flat black corner comes back with a bright textured ghost of the label.
+        """
+        w = h = _ALPHA_NATIVE_WIDTH
+        haloed_u8, halo_full = _ringed_mark(w, h, bg=0.0, ring=120.0, glyph=230.0)
+
+        eng = DoubaoEngine()
+        mask = eng.footprint_mask(haloed_u8)
+        assert mask is not None
+        assert float(np.mean(mask[halo_full] > 0)) >= 0.97
+
+        cleaned, region = registry.get_mark("doubao").remove(haloed_u8, backend="cv2")
+        assert region is not None
+        ys, xs = np.nonzero(halo_full)
+        corner = cleaned[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+        assert float(np.percentile(corner, 99)) < 40.0
+
+
+def test_fading_glow_still_widens_the_mask():
+    """A glow around glyphs rendered heavier than the alpha still widens the mask.
+
+    Evidence growth absorbs the heavier strokes. The glow probe must read the ring
+    around the template's own footprint: probing around the grown footprint moved
+    the ring past the glow, so the glow went undetected and stayed unmasked, as it
+    did on six corpus carriers.
+    """
+    w = h = _ALPHA_NATIVE_WIDTH
+    at = _alpha_template()
+    assert at is not None
+    gw, gh = int(_ALPHA_WIDTH_FRAC * w), int(_ALPHA_HEIGHT_FRAC * w)
+    margin = int(0.015 * w)
+    ax, ay = w - margin - gw, h - margin - gh
+    resized = cv2.resize(at, (gw, gh))
+    # The profile measured on corpus carriers: glyphs rendered heavier than the
+    # bundled alpha, gray over a dark corner, with a glow that decays over about
+    # eight pixels.
+    heavy = cv2.dilate(resized, np.ones((7, 7), np.uint8))
+    core = (heavy > 0.15).astype(np.uint8)
+    dist = cv2.distanceTransform((core == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    glow = 25.0 + 40.0 * np.exp(-dist / 2.0)
+    roi = np.repeat(glow[:, :, None], 3, axis=2).astype(np.float32)
+    a3 = heavy[:, :, None]
+    image = np.full((h, w, 3), 25, np.uint8)
+    image[ay : ay + gh, ax : ax + gw] = (a3 * 120.0 + (1.0 - a3) * roi).clip(0, 255).astype(np.uint8)
+    faint = np.zeros((h, w), dtype=bool)
+    faint[ay : ay + gh, ax : ax + gw] = (core == 0) & (dist <= 6)
+
+    mask = DoubaoEngine().footprint_mask(image)
+
+    assert mask is not None
+    assert float(np.mean(mask[faint] > 0)) >= 0.97
+
+
+def _textured_halo_mark(w: int = _ALPHA_NATIVE_WIDTH, h: int = _ALPHA_NATIVE_WIDTH):
+    """Render the wordmark with a soft anti-aliased edge and glow over smooth texture.
+
+    The renderer's edge is wider than the asset's, as on real large exports, so a
+    footprint that only follows the asset leaves a faint ring of mark pixels behind.
+    Returns ``(watermarked_uint8, clean_uint8)``.
+    """
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    clean = np.stack(
+        (
+            60 + 25 * np.sin(xx / 37.0) + 20 * np.cos(yy / 23.0) + 0.02 * xx,
+            80 + 20 * np.sin((xx + yy) / 41.0) + 15 * np.cos(yy / 17.0),
+            50 + 30 * np.cos(xx / 29.0) * np.sin(yy / 31.0),
+        ),
+        axis=2,
+    )
+    at = _alpha_template()
+    assert at is not None
+    gw, gh = int(_ALPHA_WIDTH_FRAC * w), int(_ALPHA_HEIGHT_FRAC * w)
+    margin = int(0.015 * w)
+    ax, ay = w - margin - gw, h - margin - gh
+    supersampled = cv2.resize(at, (gw * 2, gh * 2), interpolation=cv2.INTER_CUBIC).clip(0, 1)
+    alpha = cv2.resize(supersampled, (gw, gh), interpolation=cv2.INTER_AREA)
+    alpha = np.maximum(alpha, 0.35 * cv2.GaussianBlur(alpha, (0, 0), 2.0))
+    amap = np.zeros((h, w, 1), np.float32)
+    amap[ay : ay + gh, ax : ax + gw, 0] = 0.85 * alpha
+    marked = (amap * 245.0 + (1 - amap) * clean).clip(0, 255).astype(np.uint8)
+    return marked, clean.clip(0, 255).astype(np.uint8)
+
+
+class TestLargeGlyphHalo:
+    def test_footprint_covers_the_antialiased_halo(self):
+        """Every pixel the mark visibly changes is inside the removal mask.
+
+        Pixels outside the mask are never filled, so an uncovered halo ring stays in
+        the output whatever the backend; learned inpainters also extend it back into
+        the glyph outlines.
+        """
+        marked, clean = _textured_halo_mark()
+        assert DoubaoEngine().detect(marked).detected
+        mask = DoubaoEngine().footprint_mask(marked)
+        assert mask is not None
+        footprint = np.abs(marked.astype(np.int16) - clean).max(axis=2) > 6
+        uncovered = footprint & (mask == 0)
+        assert np.count_nonzero(uncovered) <= 0.005 * np.count_nonzero(footprint)
+
+    @pytest.mark.skipif(not _lama_cached(), reason="requires onnxruntime and the cached LaMa ONNX model")
+    def test_learned_fill_leaves_no_glyph_outlines_on_the_real_sample(self):
+        """LaMa must not redraw the wordmark outlines from a halo left outside the mask."""
+        img = load_image_bgr(SAMPLE)
+        out, region = registry.get_mark("doubao").remove(img, backend="lama")
+        assert region is not None
+        assert _glyph_outline_ncc(img, img) > 0.8
+        assert _glyph_outline_ncc(img, out) < 0.08
 
 
 class TestDegenerateAndChannelInputs:

@@ -73,6 +73,11 @@ _BATCHING_ONNX_PROVIDERS: frozenset[str] = frozenset(
 )
 
 
+def clear_session_cache() -> None:
+    """Evict cached ONNX inpainting sessions (LaMa / MI-GAN) from memory."""
+    _sessions.clear()
+
+
 @dataclass(frozen=True)
 class _LearnedBackend:
     """One optional model-backed fill: its human label and the module-level names of
@@ -182,6 +187,12 @@ def _padded_crop_box(
     context the inpainter sees (LaMa then resizes the crop to its fixed square,
     MI-GAN feeds it at native resolution).
     """
+    if mask.dtype == np.uint8:
+        rx, ry, rw, rh = cv2.boundingRect(mask)
+        if rw == 0 or rh == 0:
+            return None
+        pad = max(pad_min, int(pad_frac * max(rw, rh)))
+        return max(0, rx - pad), max(0, ry - pad), min(w, rx + rw + pad), min(h, ry + rh + pad)
     ys, xs = np.where(mask > 0)
     if len(xs) == 0:
         return None
@@ -189,6 +200,40 @@ def _padded_crop_box(
     x0, y0 = max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad)
     x1, y1 = min(w, int(xs.max()) + 1 + pad), min(h, int(ys.max()) + 1 + pad)
     return x0, y0, x1, y1
+
+
+def _inpaint_alpha_plane(
+    alpha: NDArray[Any],
+    mask: NDArray[Any],
+    *,
+    radius: int = 6,
+    flag: int = cv2.INPAINT_TELEA,
+) -> NDArray[Any]:
+    """Inpaint a BGRA alpha plane across ``mask`` when the mask borders transparency.
+
+    Opaque or non-transparent alpha planes (including smooth gradients) stay
+    bit-exact unchanged; a mark stamped onto a transparent region (``alpha == 0``
+    in the immediate border around ``mask``, ``alpha > 0`` inside ``mask``) has
+    its alpha inpainted from the surrounding transparency so no dark silhouette
+    survives in the output PNG.
+    """
+    h, w = alpha.shape[:2]
+    box = _padded_crop_box(mask, h, w, pad_frac=0.05, pad_min=max(16, int(radius) * 3))
+    if box is None:
+        return alpha
+    x0, y0, x1, y1 = box
+    crop_alpha = alpha[y0:y1, x0:x1]
+    crop_mask = mask[y0:y1, x0:x1]
+    hole = crop_mask > 0
+    if not hole.any() or not np.any(crop_alpha[hole] > 0):
+        return alpha
+    ring = (cv2.dilate(hole.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (~hole)
+    if not ring.any() or not np.any(crop_alpha[ring] == 0):
+        return alpha
+    filled = cv2.inpaint(np.ascontiguousarray(crop_alpha), crop_mask, radius, flag)
+    out = alpha.copy()
+    out[y0:y1, x0:x1][hole] = filled[hole]
+    return out
 
 
 def erase_cv2(
@@ -201,22 +246,39 @@ def erase_cv2(
     """Inpaint ``mask`` with classical cv2 inpainting (CPU, no extra deps).
 
     Accepts 1-/3-channel BGR (passed straight to ``cv2.inpaint``) and 4-channel
-    BGRA: ``cv2.inpaint`` rejects 4 channels, so the alpha plane is split off,
-    the BGR is inpainted, and alpha is re-attached unchanged.
+    BGRA: ``cv2.inpaint`` rejects 4 channels, so BGR and alpha are inpainted
+    separately (uniform alpha planes stay untouched; marks stamped over
+    transparent pixels clear to their surrounding alpha).
 
     A deeper-than-8-bit source is filled through :func:`_erase_via_uint8`: OpenCV's
     inpaint takes 16-bit only as a single channel, so 16-bit colour would otherwise
     raise a bare ``icvInpaint`` "Unsupported format" error.
     """
     flag = cv2.INPAINT_TELEA if method == "telea" else cv2.INPAINT_NS
-    if image_bgr.dtype == np.uint16 and image_bgr.ndim == 2:
-        return cv2.inpaint(image_bgr, mask, radius, flag)
-    if image_bgr.dtype != np.uint8:
+    if image_bgr.dtype != np.uint8 and not (image_bgr.dtype == np.uint16 and image_bgr.ndim == 2):
         return _erase_via_uint8(lambda img, m: erase_cv2(img, m, method=method, radius=radius), image_bgr, mask)
-    if image_bgr.ndim == 3 and image_bgr.shape[2] == 4:
-        bgr = cv2.inpaint(image_bgr[:, :, :3], mask, radius, flag)
-        return np.dstack([bgr, image_bgr[:, :, 3]])
-    return cv2.inpaint(image_bgr, mask, radius, flag)
+    h, w = image_bgr.shape[:2]
+    box = _padded_crop_box(mask, h, w, pad_frac=0.05, pad_min=max(16, int(radius) * 3))
+    if box is None:
+        return image_bgr.copy()
+    x0, y0, x1, y1 = box
+    use_crop = (x1 - x0) * (y1 - y0) < int(h * w * 0.75)
+    work_img = image_bgr[y0:y1, x0:x1] if use_crop else image_bgr
+    work_mask = mask[y0:y1, x0:x1] if use_crop else mask
+    if work_img.dtype == np.uint16 and work_img.ndim == 2:
+        filled = cv2.inpaint(work_img, work_mask, radius, flag)
+    elif work_img.ndim == 3 and work_img.shape[2] == 4:
+        bgr = cv2.inpaint(work_img[:, :, :3], work_mask, radius, flag)
+        alpha = _inpaint_alpha_plane(work_img[:, :, 3], work_mask, radius=radius, flag=flag)
+        filled = np.dstack([bgr, alpha])
+    else:
+        filled = cv2.inpaint(work_img, work_mask, radius, flag)
+    if not use_crop:
+        return filled
+    out = image_bgr.copy()
+    hole = work_mask > 0
+    out[y0:y1, x0:x1][hole] = filled[hole]
+    return out
 
 
 def lama_available() -> bool:
@@ -278,6 +340,31 @@ def backend_prefers_batching(backend: Backend) -> bool:
     return False
 
 
+def _squared_box(box: tuple[int, int, int, int], h: int, w: int) -> tuple[int, int, int, int]:
+    """Grow ``box``'s short side toward a square, shifting it inward at the image edge.
+
+    LaMa resizes its crop to a fixed square, so a wide strip around a one-line text
+    mark was squashed several-fold on one axis before inference. On synthetic stamps
+    of the text marks a square crop raised the fill's PSNR by 1-6 dB."""
+    x0, y0, x1, y1 = box
+    side = min(max(x1 - x0, y1 - y0), h, w)
+
+    def grow(a0: int, a1: int, limit: int) -> tuple[int, int]:
+        need = side - (a1 - a0)
+        if need <= 0:
+            return a0, a1
+        a0, a1 = a0 - need // 2, a1 + need - need // 2
+        if a0 < 0:
+            a0, a1 = 0, a1 - a0
+        if a1 > limit:
+            a0, a1 = a0 - (a1 - limit), limit
+        return a0, a1
+
+    x0, x1 = grow(x0, x1, w)
+    y0, y1 = grow(y0, y1, h)
+    return x0, y0, x1, y1
+
+
 def _prepare_lama_crop(
     image_bgr: NDArray[Any],
     mask: NDArray[Any],
@@ -288,6 +375,7 @@ def _prepare_lama_crop(
     box = _padded_crop_box(mask, h, w, pad_frac=0.4, pad_min=16)
     if box is None:
         return None
+    box = _squared_box(box, h, w)
     cx0, cy0, cx1, cy1 = box
     crop = image_bgr[cy0:cy1, cx0:cx1]
     crop_mask = mask[cy0:cy1, cx0:cx1]
@@ -333,7 +421,8 @@ def erase_lama(image_bgr: NDArray[Any], mask: NDArray[Any]) -> NDArray[Any]:
 
     Like ``erase_cv2``, accepts 1-channel (grayscale) and 4-channel (BGRA) input:
     LaMa runs on 3-channel BGR, so grayscale is promoted to BGR (result demoted
-    back) and a BGRA alpha plane is split off and re-attached unchanged. Without
+    back) and a BGRA alpha plane is split off, inpainted when the mask borders
+    transparency, and re-attached. Without
     this the ``cv2.cvtColor(..., BGR2RGB)`` below would crash on grayscale and
     silently drop alpha on BGRA.
 
@@ -349,7 +438,8 @@ def erase_lama(image_bgr: NDArray[Any], mask: NDArray[Any]) -> NDArray[Any]:
         return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     if image_bgr.ndim == 3 and image_bgr.shape[2] == 4:
         bgr = erase_lama(np.ascontiguousarray(image_bgr[:, :, :3]), mask)
-        return np.dstack([bgr, image_bgr[:, :, 3]])
+        alpha = _inpaint_alpha_plane(image_bgr[:, :, 3], mask)
+        return np.dstack([bgr, alpha])
     session = _get_lama_session()
     inp = session.get_inputs()  # type: ignore[attr-defined]
     img_name, mask_name = inp[0].name, inp[1].name
@@ -396,9 +486,14 @@ def _prepare_migan_crop(
     crop_bgr = to_bgr(image_bgr[cy0:cy1, cx0:cx1])
     scale = _full_scale(image_bgr)
     work_bgr = crop_bgr if image_bgr.dtype == np.uint8 else cv2.convertScaleAbs(crop_bgr, alpha=255.0 / scale)
+    hole = (crop_mask > 127).astype(np.uint8) * 255
+    # MI-GAN still sees the pixels under the hole and copies them: a bright label it was
+    # asked to erase came back as a white streak. A classical pre-fill hands it the
+    # surrounding colours instead; on synthetic stamps of every mark it was neutral.
+    work_bgr = cv2.inpaint(work_bgr, hole, 6, cv2.INPAINT_TELEA)
     rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
     # Invert to MI-GAN polarity: 255 where KNOWN (keep), 0 where hole (erase)
-    known = ((crop_mask <= 127).astype(np.uint8) * 255)[None]
+    known = (255 - hole)[None]
     return box, scale, np.transpose(rgb, (2, 0, 1)), known
 
 
@@ -431,6 +526,8 @@ def _apply_migan_crop(
         destination[hole] = filled[hole]
     else:
         _paste_scaled_uint8_fill(destination, filled, crop_mask, scale, image_bgr.dtype)
+    if image_bgr.ndim == 3 and image_bgr.shape[2] == 4:
+        region[..., 3] = _inpaint_alpha_plane(region[..., 3], crop_mask)
     return result
 
 

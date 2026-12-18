@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from numpy.typing import NDArray
 
@@ -221,6 +221,38 @@ def remove_visible(
     return report.image, report.labels
 
 
+def _run_auto_marks_with_alpha(
+    loaded: _VisibleInput,
+    *,
+    sensitivity: Sensitivity,
+    backend: Backend,
+) -> tuple[VisibleRemovalResult, NDArray[Any] | None]:
+    """Run auto visible-mark removal while letting transparent BGRA alpha planes clean too."""
+    import numpy as np
+
+    from remove_ai_watermarks import watermark_registry
+
+    work_image = (
+        np.dstack([loaded.bgr, loaded.alpha])
+        if loaded.alpha is not None and loaded.bgr.ndim == 3 and loaded.bgr.shape[2] == 3
+        else loaded.bgr
+    )
+    report = watermark_registry.remove_auto_marks_detailed(
+        work_image,
+        sensitivity=sensitivity,
+        provenance=loaded.provenance,
+        vetoed_marks=loaded.vetoed_marks,
+        backend=backend,
+    )
+    out_alpha = loaded.alpha
+    if loaded.alpha is not None and report.image.ndim == 3 and report.image.shape[2] == 4:
+        from dataclasses import replace
+
+        out_alpha = report.image[:, :, 3]
+        report = replace(report, image=report.image[:, :, :3])
+    return report, out_alpha
+
+
 def remove_visible_detailed(
     source: str | Path | NDArray[Any],
     output: str | Path | None = None,
@@ -245,16 +277,16 @@ def remove_visible_detailed(
 
     watermark_registry.validate_sensitivity(sensitivity)
     loaded = _load_visible_input(source)
-    report = watermark_registry.remove_auto_marks_detailed(
-        loaded.bgr,
-        sensitivity=sensitivity,
-        provenance=loaded.provenance,
-        vetoed_marks=loaded.vetoed_marks,
-        backend=backend,
-    )
+    report, out_alpha = _run_auto_marks_with_alpha(loaded, sensitivity=sensitivity, backend=backend)
     if output is not None:
         _write_visible_result(
-            loaded,
+            _VisibleInput(
+                bgr=loaded.bgr,
+                alpha=out_alpha,
+                path=loaded.path,
+                provenance=loaded.provenance,
+                vetoed_marks=loaded.vetoed_marks,
+            ),
             report.image,
             report.labels,
             output,
@@ -304,7 +336,6 @@ class InvisibleOptions:
     tile_size: int = 1024
     tile_overlap: int = 128
     text_manifest: Path | None = None
-    fidelity_anchor: bool = False
 
 
 # What the invisible stage did. "unavailable" is the one outcome the caller must
@@ -417,10 +448,11 @@ def _provenance_from_report(report: Any, path: Path) -> frozenset[str]:
     Shared by :func:`visible_provenance` and the evidence holder so the two cannot
     drift; which evidence confirms which mark is data on the registry row.
     """
+    from remove_ai_watermarks._internal.constants import watermark_platform_text
     from remove_ai_watermarks.watermark_registry import known_marks
 
     signal_names = {signal.name for signal in report.signals}
-    platform = (report.platform or "").lower()
+    platform = watermark_platform_text(report.platform)
     keys: set[str] = set()
     aigc = False
     for mark in known_marks():
@@ -518,8 +550,9 @@ def remove_all(
             raise OSError(f"failed to write the staged intermediate: {staged}")
 
         # ── 2. Invisible watermark ──
+        visible_vendor = _visible_vendor(m.key for m in visible.marks)
         outcome: InvisibleOutcome = (
-            _run_invisible(src, staged, staged, opts, engine, say, evidence, force)
+            _run_invisible(src, staged, staged, opts, engine, say, evidence, force, lambda: visible_vendor)
             if include_invisible
             else "no-signal"
         )
@@ -551,14 +584,53 @@ def remove_all(
         if final_bgr is None:
             raise OSError(f"failed to read back the staged intermediate: {staged}")
         out.parent.mkdir(parents=True, exist_ok=True)
-        if not image_io.write_bgr_with_alpha(
-            out, final_bgr, alpha, display_tags_from=staged, orientation_applied=False
-        ):
+        if not _publish_image(out, final_bgr, alpha, display_tags_from=staged):
             raise OSError(f"failed to write output (is the destination writable?): {out}")
     finally:
         if staged.exists():
             staged.unlink()
     return RemoveAllResult(out, visible_label, outcome, visible.status, visible.marks)
+
+
+def _publish_image(out: Path, bgr: NDArray[Any], alpha: NDArray[Any] | None, *, display_tags_from: Path) -> bool:
+    """Write through a staged sibling, so a failed write never truncates an existing ``out``."""
+    import shutil
+
+    from remove_ai_watermarks import image_io
+    from remove_ai_watermarks._internal.utils import staged_sibling
+
+    # In-place batches are supported: keep a symlinked destination pointing at its file.
+    target = out.resolve()
+    with suppress(_ImageWriteFailed), staged_sibling(target) as staged:
+        if not image_io.write_bgr_with_alpha(
+            staged, bgr, alpha, display_tags_from=display_tags_from, orientation_applied=False
+        ):
+            raise _ImageWriteFailed
+        if target.exists():
+            shutil.copymode(target, staged)
+        return True
+    return False
+
+
+class _ImageWriteFailed(Exception):
+    """Abandon a staged image without publishing it."""
+
+
+def _visible_vendor(keys: Iterable[str]) -> Literal["google"] | None:
+    """The cohort a visible mark names: Gemini's sparkle ships with SynthID pixels."""
+    return "google" if "gemini" in keys else None
+
+
+def visible_vendor_of(path: Path, evidence: _SourceEvidence | None = None) -> Literal["google"] | None:
+    """Name the pixel-watermark cohort from the visible marks of an image on disk."""
+    from remove_ai_watermarks import image_io, watermark_registry
+
+    image, _alpha = image_io.read_bgr_and_alpha(path)
+    if image is None:
+        return None
+    provenance, vetoed = (evidence or _SourceEvidence(path)).visible_context()
+    detections = watermark_registry.detect_marks(image, include_explicit=False, provenance=provenance)
+    return _visible_vendor(d.key for d in detections if d.detected and d.key not in vetoed)
 
 
 def _run_invisible(
@@ -570,6 +642,7 @@ def _run_invisible(
     say: Callable[[str, str], None],
     evidence: _SourceEvidence,
     force: bool,
+    visible_vendor: Callable[[], Literal["google"] | None] = lambda: None,
 ) -> InvisibleOutcome:
     """Run, or deliberately skip, the diffusion scrub.
 
@@ -584,7 +657,7 @@ def _run_invisible(
     if not is_available():
         say("invisible", "unavailable")
         return "unavailable"
-    if not (force or opts.vendor is not None or evidence.has_invisible_target()):
+    if not (force or opts.vendor is not None or evidence.has_invisible_target() or visible_vendor() is not None):
         say("invisible", "no-signal")
         return "no-signal"
 
@@ -594,7 +667,7 @@ def _run_invisible(
     # naming the cohort (e.g. "meta" for Muse Image Content Seal, which carries no
     # provenance to detect) asserts the pixel watermark is present, so the no-signal
     # gate must not skip it.
-    vendor = opts.vendor or vendor_for_strength(vendor_source)
+    vendor = opts.vendor or vendor_for_strength(vendor_source) or visible_vendor()
     # Report the strength the engine will actually execute, resolved the same way it
     # resolves it, so the reported value cannot drift from the executed one.
     with suppress(Exception):
@@ -627,7 +700,6 @@ def _run_invisible(
         tile_size=opts.tile_size,
         tile_overlap=opts.tile_overlap,
         text_manifest=opts.text_manifest,
-        fidelity_anchor=opts.fidelity_anchor,
     )
     say("invisible", "removed")
     return "removed"
@@ -798,19 +870,9 @@ def _run_batch_one(
         # output directory once produced zero files and still exited 0 (Tier E).
         # Always read the ORIGINAL: a stale out_path from a previous run must not be
         # re-processed as if it were the input.
-        from remove_ai_watermarks import watermark_registry
-
         loaded = _load_visible_input(img_path)
-        visible = watermark_registry.remove_auto_marks_detailed(
-            loaded.bgr,
-            sensitivity=sensitivity,
-            provenance=loaded.provenance,
-            vetoed_marks=loaded.vetoed_marks,
-            backend=backend,
-        )
-        if not image_io.write_bgr_with_alpha(
-            out_path, visible.image, loaded.alpha, display_tags_from=img_path, orientation_applied=False
-        ):
+        visible, out_alpha = _run_auto_marks_with_alpha(loaded, sensitivity=sensitivity, backend=backend)
+        if not _publish_image(out_path, visible.image, out_alpha, display_tags_from=img_path):
             raise OSError(f"failed to write output (is the destination writable?): {out_path}")
         return BatchItemResult(img_path, out_path, mode, visible.status, visible.marks)
 
@@ -823,6 +885,7 @@ def _run_batch_one(
     # Invisible-only has no preceding visible pass. An output from an earlier run
     # may already exist; only the current outcome decides whether to copy through.
     # The input IS the pristine original for both the gate and the vendor probe.
+    item_evidence = _SourceEvidence(img_path)
     outcome = _run_invisible(
         img_path,
         img_path,
@@ -830,15 +893,14 @@ def _run_batch_one(
         invisible if invisible is not None else InvisibleOptions(),
         engine,
         lambda stage, detail: say(img_path, stage, detail),
-        _SourceEvidence(img_path),
+        item_evidence,
         force,
+        lambda: visible_vendor_of(img_path, item_evidence),
     )
     if outcome != "removed" and out_path.resolve() != img_path.resolve():
         # Keep the output directory COMPLETE even when the pixels are deliberately
         # left alone; a hole the caller cannot see is worse than an unchanged copy.
         src_bgr, src_alpha = image_io.read_bgr_and_alpha(img_path)
-        if src_bgr is None or not image_io.write_bgr_with_alpha(
-            out_path, src_bgr, src_alpha, display_tags_from=img_path, orientation_applied=False
-        ):
+        if src_bgr is None or not _publish_image(out_path, src_bgr, src_alpha, display_tags_from=img_path):
             raise OSError(f"failed to copy input through to output: {out_path}")
     return BatchItemResult(img_path, out_path, mode, invisible=outcome)

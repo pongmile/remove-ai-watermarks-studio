@@ -6,7 +6,7 @@ contracts that unit tests with fakes cannot.
 
 WHAT IT COVERS AND WHY THAT SHAPE
   * Every choice-valued flag at least once (`--backend`, `--sensitivity`, `--mark`,
-    `--mode`, `--inpaint-method`, ...). Full permutation is combinatorially large and
+    `--mode`, ...). Full permutation is combinatorially large and
     mostly meaningless; dead branches and typos hide in the CHOICES, not in their
     products.
   * Every input FORMAT and shape edge case through the pixel paths -- PNG/JPEG/WebP/
@@ -233,30 +233,43 @@ def main() -> None:
     r.run("visible no-mark exits 2", ["visible", str(chatgpt), "-o", str(noout)], expect_exit=EXIT_NO_VISIBLE_MARK)
     r.check("visible no-mark writes NO output", not noout.exists(), "wrote an output for an undetected mark")
 
-    # ---- erase: backends, methods, repeated regions, dilate ------------------
-    for method in ("telea", "ns"):
-        r.run(
-            f"erase --inpaint-method {method}",
-            [
-                "erase",
-                str(doubao),
-                "--region",
-                "10,10,60,30",
-                "--inpaint-method",
-                method,
-                "-o",
-                str(tmp / f"e_{method}.png"),
-            ],
-        )
+    # ---- erase: backends, repeated regions, dilate ---------------------------
+    r.run(
+        "erase rejects retired --inpaint-method",
+        ["erase", str(doubao), "--region", "10,10,60,30", "--inpaint-method", "telea"],
+        expect_exit=2,
+    )
     r.run(
         "erase repeated --region",
-        ["erase", str(doubao), "--region", "10,10,40,20", "--region", "80,80,40,20", "-o", str(tmp / "e_multi.png")],
+        [
+            "erase",
+            str(doubao),
+            "--region",
+            "10,10,40,20",
+            "--region",
+            "80,80,40,20",
+            "--backend",
+            "cv2",
+            "-o",
+            str(tmp / "e_multi.png"),
+        ],
     )
     r.run(
         "erase --dilate",
-        ["erase", str(doubao), "--region", "10,10,40,20", "--dilate", "5", "-o", str(tmp / "e_dil.png")],
+        [
+            "erase",
+            str(doubao),
+            "--region",
+            "10,10,40,20",
+            "--dilate",
+            "5",
+            "--backend",
+            "cv2",
+            "-o",
+            str(tmp / "e_dil.png"),
+        ],
     )
-    for backend in ("cv2", "migan", "lama"):
+    for backend in ("auto", "cv2", "migan", "lama"):
         have = {"migan": migan_available(), "lama": lama_available()}.get(backend, True)
         if not have:
             r.skip(f"erase --backend {backend}", f"the `{backend}` extra is not installed")
@@ -277,7 +290,18 @@ def main() -> None:
         )
     r.run(
         "erase --dilate 0 (no dilation)",
-        ["erase", str(doubao), "--region", "10,10,40,20", "--dilate", "0", "-o", str(tmp / "e_d0.png")],
+        [
+            "erase",
+            str(doubao),
+            "--region",
+            "10,10,40,20",
+            "--dilate",
+            "0",
+            "--backend",
+            "cv2",
+            "-o",
+            str(tmp / "e_d0.png"),
+        ],
     )
     r.run("erase rejects a malformed --region", ["erase", str(doubao), "--region", "not,a,box"], expect_exit=2)
 
@@ -364,8 +388,7 @@ def _knob_rows(r: Runner, tmp: Path, img: Path) -> None:
 
     Deliberately cheap (`--max-resolution 384`): these rows answer "is the knob accepted
     and does the run complete", NOT "is the output good". Quality per knob needs a
-    per-knob oracle and most of them have none (`--humanize` has no oracle at all), so
-    claiming more here would be dishonest.
+    per-knob oracle, so claiming more here would be dishonest.
     """
     # Both surviving profiles are CUDA-only, pin a fixed model stack and let each stage
     # own its schedule and CFG. The knobs that used to contradict that (--model, --steps,
@@ -394,6 +417,10 @@ def _knob_rows(r: Runner, tmp: Path, img: Path) -> None:
         (["--model", "org/custom"], "model"),
         (["--device", "cpu"], "devcpu"),
         (["--auto"], "auto"),
+        (["--humanize", "0.3"], "hum"),
+        (["--unsharp", "0.5"], "uns"),
+        (["--fidelity-anchor"], "fa"),
+        (["--text-manifest", "boxes.json"], "tm"),
     ):
         run(f"{args[0]} is no longer an option", args, tag=tag, expect=2)
 
@@ -411,8 +438,6 @@ def _knob_rows(r: Runner, tmp: Path, img: Path) -> None:
         for label in (
             "--strength",
             "--controlnet-scale",
-            "--humanize",
-            "--unsharp",
             "--no-adaptive-polish",
             "--tile",
             "--pipeline sdxl-zimage",
@@ -423,8 +448,6 @@ def _knob_rows(r: Runner, tmp: Path, img: Path) -> None:
     run("--pipeline sdxl-zimage", ["--pipeline", "sdxl-zimage"], tag="sdxlz")
     run("--strength", ["--strength", "0.2"], tag="strength")
     run("--controlnet-scale", ["--controlnet-scale", "0.5"], tag="cns")
-    run("--humanize", ["--humanize", "0.3"], tag="hum")
-    run("--unsharp", ["--unsharp", "0.5"], tag="uns")
     run("--no-adaptive-polish", ["--no-adaptive-polish"], tag="nap")
     run("--tile", ["--tile", "--tile-size", "256", "--tile-overlap", "64"], tag="tile")
 
@@ -454,35 +477,170 @@ def _knob_rows(r: Runner, tmp: Path, img: Path) -> None:
 
 
 def _media_rows(r: Runner, tmp: Path) -> None:
-    """Audio/video metadata strip via ffmpeg -- a supported path with no corpus coverage.
+    """Exercise text, audio, and video CLI paths on deterministic fixtures."""
+    from remove_ai_watermarks.text import encode_unicode_tags
 
-    The corpus is images only, so the media is synthesized here with ffmpeg rather than
-    left untested.
-    """
-    if not shutil.which("ffmpeg"):
-        r.skip("audio/video metadata strip", "ffmpeg not on PATH")
+    tagged_txt = tmp / "tagged.txt"
+    tagged_txt.write_text(encode_unicode_tags("Draft paragraph.", "chatgpt"), encoding="utf-8")
+    r.run("text identify --json", ["text", "identify", str(tagged_txt), "--json"])
+    clean_txt = tmp / "clean.txt"
+    r.run("text metadata --remove", ["text", "metadata", str(tagged_txt), "--remove", "-o", str(clean_txt)])
+    r.check(
+        "text metadata --remove strips hidden tag",
+        clean_txt.is_file()
+        and not any(0xE0000 <= ord(char) <= 0xE007F for char in clean_txt.read_text(encoding="utf-8", errors="ignore")),
+        "missing text output or surviving Unicode Tag",
+    )
+
+    r.run("video all --help parses full knob set", ["video", "all", "--help"])
+    r.run(
+        "video invisible --profile seedance --audio-vendor google --help",
+        ["video", "invisible", "--profile", "seedance", "--audio-vendor", "google", "--help"],
+    )
+    r.run(
+        "video invisible --profile wan21-synthid --help",
+        ["video", "invisible", "--profile", "wan21-synthid", "--help"],
+    )
+    _ffmpeg_media_rows(r, tmp)
+
+
+def _ffmpeg_media_rows(r: Runner, tmp: Path) -> None:
+    """Synthesize audio/video fixtures with system or bundled FFmpeg and verify CLI contracts."""
+    import importlib.util
+
+    from remove_ai_watermarks.video_tools import find_video_tool
+
+    try:
+        ffmpeg = find_video_tool("ffmpeg")
+    except RuntimeError as error:
+        r.check("audio/video smoke rows", False, str(error))
         return
+    if ffmpeg is None:
+        r.skip("audio/video smoke rows", 'install system FFmpeg or "remove-ai-watermarks[video]"')
+        return
+
+    def _synthesize(label: str, dest: Path, ff_args: list[str]) -> bool:
+        made = subprocess.run(  # noqa: S603
+            [ffmpeg, "-y", *ff_args, str(dest)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if made.returncode != 0 or not dest.exists():
+            err = (made.stderr or "").strip()[-200:]
+            r.check(f"{label} fixture synthesis", False, err or f"ffmpeg exited {made.returncode}")
+            return False
+        return True
+
+    def _check_non_empty(label: str, path: Path) -> None:
+        r.check(label, path.is_file() and path.stat().st_size > 0, "missing or empty output")
+
+    mp4_src = tmp / "media.mp4"
     for name, gen in (
         ("mp4", ["-f", "lavfi", "-i", "testsrc=duration=1:size=128x128:rate=8", "-pix_fmt", "yuv420p"]),
         ("mp3", ["-f", "lavfi", "-i", "sine=frequency=440:duration=1"]),
     ):
         src = tmp / f"media.{name}"
-        ff = shutil.which("ffmpeg") or "ffmpeg"
-        made = subprocess.run(  # noqa: S603
-            [ff, "-y", *gen, "-metadata", "comment=Made with AI", str(src)],
-            capture_output=True,
-            check=False,
-        )
-        if made.returncode != 0 or not src.exists():
-            r.skip(f"{name} metadata strip", "ffmpeg could not synthesize the fixture")
+        if not _synthesize(name, src, [*gen, "-metadata", "comment=Made with AI"]):
             continue
         out = tmp / f"media_clean.{name}"
         r.run(f"{name} metadata strip runs", ["metadata", str(src), "--remove", "-o", str(out)], expect_exit=0)
-        r.check(
-            f"{name} strip produced a non-empty file",
-            out.is_file() and out.stat().st_size > 0,
-            "missing or empty output",
+        _check_non_empty(f"{name} strip produced a non-empty file", out)
+        if name == "mp4":
+            r.run("video identify --json", ["video", "identify", str(src), "--no-visible", "--json"])
+            vmeta = tmp / "vmeta_clean.mp4"
+            r.run("video metadata --remove", ["video", "metadata", str(src), "--remove", "-o", str(vmeta)])
+            _check_non_empty("video metadata --remove produced a non-empty file", vmeta)
+            no_vid_out = tmp / "must_not_exist_video.mp4"
+            r.run(
+                "video visible no-mark exits 2",
+                ["video", "visible", str(src), "-o", str(no_vid_out)],
+                expect_exit=EXIT_NO_VISIBLE_MARK,
+            )
+            r.check(
+                "video visible no-mark writes NO output",
+                not no_vid_out.exists(),
+                "wrote an output for an undetected video mark",
+            )
+            verase = tmp / "verase.mp4"
+            r.run(
+                "video erase --region",
+                ["video", "erase", str(src), "--region", "8,8,24,24", "--backend", "cv2", "-o", str(verase)],
+            )
+            _check_non_empty("video erase produced a non-empty file", verase)
+            r.run(
+                "video invisible rejects retired --keep-fps",
+                ["video", "invisible", str(src), "--keep-fps"],
+                expect_exit=2,
+            )
+        elif name == "mp3":
+            r.run("audio identify --no-invisible --json", ["audio", "identify", str(src), "--no-invisible", "--json"])
+            ameta = tmp / "ameta_clean.mp3"
+            r.run("audio metadata --remove", ["audio", "metadata", str(src), "--remove", "-o", str(ameta)])
+            _check_non_empty("audio metadata --remove produced a non-empty file", ameta)
+
+    veo_sample = REPO / "data" / "fixtures" / "visible" / "veo" / "example.mp4"
+    if veo_sample.is_file():
+        veo_out = tmp / "veo_clean.mp4"
+        r.run(
+            "video visible --mark veo --encoder auto",
+            [
+                "video",
+                "visible",
+                str(veo_sample),
+                "--mark",
+                "veo",
+                "--backend",
+                "cv2",
+                "--encoder",
+                "auto",
+                "-o",
+                str(veo_out),
+            ],
         )
+        _check_non_empty("video visible veo produced a non-empty file", veo_out)
+
+    if importlib.util.find_spec("scipy") is not None:
+        av_src = tmp / "media_av.mkv"
+        if mp4_src.is_file():
+            video_in = ["-i", str(mp4_src)]
+            video_codec = ["-c:v", "copy"]
+        else:
+            video_in = ["-f", "lavfi", "-i", "testsrc=duration=1:size=128x128:rate=8"]
+            video_codec = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        if _synthesize(
+            "mkv audio+video",
+            av_src,
+            [
+                *video_in,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                *video_codec,
+                "-c:a",
+                "pcm_s16le",
+                "-shortest",
+            ],
+        ):
+            va_out = tmp / "video_audio_clean.mkv"
+            r.run(
+                "video audio --method spectral --vendor meta",
+                [
+                    "video",
+                    "audio",
+                    str(av_src),
+                    "--method",
+                    "spectral",
+                    "--vendor",
+                    "meta",
+                    "--force",
+                    "--no-verify",
+                    "-o",
+                    str(va_out),
+                ],
+            )
+            _check_non_empty("video audio produced a non-empty file", va_out)
 
 
 def _sdxl_watermark_bits(img: object) -> float:

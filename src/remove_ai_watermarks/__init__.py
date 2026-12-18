@@ -13,8 +13,8 @@ High-level API (lazy, so ``import remove_ai_watermarks`` stays cheap)::
     raiw.remove_video_batch("videos", "videos_clean")   # complete per-file results
     raiw.remove_video_metadata("in.mp4", "out.mp4")     # verified metadata strip
     raiw.remove_video_invisible("in.mp4", "out.mp4")    # calibrated video-pixel regeneration
-    raiw.remove_video_seedance_experimental("in.mp4", "out.mp4")  # opt-in Seedance experiment
-    raiw.remove_video_wan_experimental("in.mp4", "out.mp4")       # opt-in CUDA 3D Wan 2.1 experiment
+    raiw.remove_video_seedance("in.mp4", "out.mp4")     # Seedance video regeneration
+    raiw.remove_video_wan("in.mp4", "out.mp4")          # 3D Wan 2.1 video regeneration (CUDA/MPS)
     raiw.remove_video_visible("in.mp4", "out.mp4")      # stable visible video-mark removal
     raiw.identify_audio("in.wav", scheme="auto")        # -> AudioProvenanceReport
     raiw.inspect_audio_metadata("in.mp3")               # -> AudioMetadataReport
@@ -46,7 +46,7 @@ _os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 _warnings.filterwarnings("ignore", message=r".*ImageProcessorFast.*")
 
 
-__version__ = "0.66.0"
+__version__ = "0.94.4"
 
 __all__ = [
     "AudioAllResult",
@@ -79,7 +79,10 @@ __all__ = [
     "VideoMessageRemovalResult",
     "VideoMessageReport",
     "VideoMessageVerificationIncomplete",
+    "VideoSeedanceExperimentalResult",
+    "VideoSeedanceResult",
     "VideoWanExperimentalResult",
+    "VideoWanResult",
     "VideoWatermarkPresenceReport",
     "VisibleRemovalResult",
     "__version__",
@@ -94,6 +97,9 @@ __all__ = [
     "identify_video_message",
     "inspect_audio_metadata",
     "inspect_video_metadata",
+    "release_audio_models",
+    "release_models",
+    "release_video_models",
     "remove_all",
     "remove_audio_all",
     "remove_audio_batch",
@@ -111,8 +117,10 @@ __all__ = [
     "remove_video_message",
     "remove_video_metadata",
     "remove_video_region",
+    "remove_video_seedance",
     "remove_video_seedance_experimental",
     "remove_video_visible",
+    "remove_video_wan",
     "remove_video_wan_experimental",
     "remove_visible",
     "remove_visible_detailed",
@@ -156,6 +164,7 @@ if TYPE_CHECKING:
         AudioWindowReading,
         identify_audio,
         inspect_audio_metadata,
+        release_audio_models,
         remove_audio_all,
         remove_audio_batch,
         remove_audio_invisible,
@@ -189,16 +198,23 @@ if TYPE_CHECKING:
     )
     from remove_ai_watermarks.video import (
         VideoEraseResult,
+        VideoSeedanceExperimentalResult,
+        VideoSeedanceResult,
         VideoWanExperimentalResult,
+        VideoWanResult,
         identify_video,
         inspect_video_metadata,
+        release_models,
+        release_video_models,
         remove_video_all,
         remove_video_batch,
         remove_video_invisible,
         remove_video_metadata,
         remove_video_region,
+        remove_video_seedance,
         remove_video_seedance_experimental,
         remove_video_visible,
+        remove_video_wan,
         remove_video_wan_experimental,
     )
     from remove_ai_watermarks.video_audio import (
@@ -260,6 +276,7 @@ def __getattr__(name: str) -> object:
         "AudioWindowReading",
         "identify_audio",
         "inspect_audio_metadata",
+        "release_audio_models",
         "remove_audio_all",
         "remove_audio_batch",
         "remove_audio_invisible",
@@ -314,16 +331,23 @@ def __getattr__(name: str) -> object:
         return getattr(text, name)
     if name in (
         "VideoEraseResult",
+        "VideoSeedanceExperimentalResult",
+        "VideoSeedanceResult",
         "VideoWanExperimentalResult",
+        "VideoWanResult",
         "identify_video",
         "inspect_video_metadata",
+        "release_models",
+        "release_video_models",
         "remove_video_all",
         "remove_video_batch",
         "remove_video_invisible",
         "remove_video_metadata",
         "remove_video_region",
+        "remove_video_seedance",
         "remove_video_seedance_experimental",
         "remove_video_visible",
+        "remove_video_wan",
         "remove_video_wan_experimental",
     ):
         from remove_ai_watermarks import video

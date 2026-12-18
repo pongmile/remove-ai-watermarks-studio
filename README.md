@@ -12,9 +12,9 @@ Remove visible AI marks, invisible watermarks, and AI provenance metadata (C2PA,
 
 ## Screenshots Gallery
 
-| Pro Before / After Compare (`<dialog>`) | Inspect AI & Source Classify v8 |
+| Pro Before / After Compare (`<dialog>`) | Inspect AI & Source Classify v12 |
 | --- | --- |
-| ![Pro Before/After Split Compare Modal](docs/screenshots/studio-compare.png) | ![Inspect AI tab with bounding-box overlay and Source Classify v8](docs/screenshots/studio-inspect.png) |
+| ![Pro Before/After Split Compare Modal](docs/screenshots/studio-compare.png) | ![Inspect AI tab with bounding-box overlay and Source Classify v12](docs/screenshots/studio-inspect.png) |
 | **Manual Erase (Auto-Detect + Box / Brush)** | **Models, Hardware & GitHub Updates (`popover`)** |
 | ![Manual Erase tab with Auto-Detect highlight and neural fill selector](docs/screenshots/studio-manual-erase.png) | ![Models & Updates slide-over drawer showing GPU/NPU telemetry and GitHub sync](docs/screenshots/studio-models-updates.png) |
 | **Bilingual UI (English / ไทย) & Light Mode** | **Before → After Sample** |
@@ -24,14 +24,14 @@ Remove visible AI marks, invisible watermarks, and AI provenance metadata (C2PA,
 
 ## What's Different From Upstream (`wiltodelta/remove-ai-watermarks`)?
 
-Everything from upstream `wiltodelta/remove-ai-watermarks` (`v0.66.0` CLI, Python API, detectors, diffusion pipelines, audio/text tools, MCP server, and Agent Skill) stays **100% intact**. This fork adds a complete desktop-grade local studio experience on top:
+Everything from upstream `wiltodelta/remove-ai-watermarks` (`v0.94.4` CLI, Python API, detectors, diffusion pipelines, audio/text tools, MCP server, and Agent Skill) stays **100% intact**. This fork adds a complete desktop-grade local studio experience on top:
 
 | Capability | Upstream `wiltodelta/remove-ai-watermarks` | Remove AI Watermarks Studio (This Fork) |
 | --- | --- | --- |
 | **Web GUI** | CLI / Python API / MCP only | **Full 4-Tab Offline Web Studio** (`Image`, `Manual Erase`, `Inspect`, `Video`) — zero external CDNs, zero telemetry |
 | **Before / After Visual QA** | Save file & compare externally | **Pro Compare Modal** (`Split` slider, `Side-by-Side`, `Fit / 100% / 200%` zoom, hold `Space` to peek, 1-click Copy/Erase/Download) |
 | **Interactive Manual Erase** | Coordinates via CLI flags | **Interactive Box & Brush Canvas** with **1-click Auto-Detect Marks**, Undo, Zoom, and MI-GAN / big-LaMa / OpenCV switching |
-| **Visual AI Inspector** | JSON / CLI text output | **Live SVG Bounding-Box Overlay**, Source Classify v8 confidence meter, vendor verdict, C2PA/EXIF tree, and 1-click jump to Clean |
+| **Visual AI Inspector** | JSON / CLI text output | **Live SVG Bounding-Box Overlay**, Source Classify v12 confidence meter, vendor verdict, C2PA/EXIF tree, and 1-click jump to Clean |
 | **Universal GPU / NPU / CPU** | NVIDIA CUDA & Apple MPS primary | **Auto-detected Universal Accelerator Layer** — NVIDIA RTX 50 Blackwell (`cu128`-safe), RTX 40/30/20, **GTX 10/16**, **AMD Radeon (ROCm & DirectML)**, **Intel Arc (XPU & OpenVINO)**, **Apple MPS**, **AI NPUs (OpenVINO / DirectML / QNN)**, and **CPU** + live Compute Device selector |
 | **Language & Theme** | English CLI | **Instant English / ไทย (Thai) UI** + zero-flash **Auto / Light / Dark** (`light-dark()`) themes |
 | **Installation & Launch** | Manual `uv` / `pip` setup | **1-Click Cross-Platform Installers** (`install.ps1` / `install.sh`), Desktop Shortcut (`make_shortcut.ps1`), **Smart Single-Instance Launcher** (`Start Studio.cmd` / `run_webapp.sh`), **Auto-Shutdown on Last Tab Close**, and **Safe Quit / Restart** with active-work warnings |
@@ -59,18 +59,18 @@ Everything from upstream `wiltodelta/remove-ai-watermarks` (`v0.66.0` CLI, Pytho
 
 ### 3. Inspect AI Tab (`Inspect`)
 - **Visual Watermark Overlay:** Renders detected visible watermark boxes with confidence scores and corner locations directly over the image.
-- **Source Classify v8 (Pixels Only):** 10-provider neural classifier that estimates AI generator family & model version (e.g., `google:gemini_2_5_flash_image`) purely from pixels even after metadata is stripped.
+- **Source Classify v12 (Pixels Only):** 10-provider neural classifier that estimates AI generator family & model version (e.g., `google:gemini_2_5_flash_image`) purely from pixels even after metadata is stripped.
 - **Provenance & Metadata Deep Scan:** Inspects **C2PA** manifests, **EXIF/XMP/IPTC**, **PNG chunks**, **ComfyUI graphs**, **TC260** tags, and **video container signals** inside an expandable Technical Details panel.
 - **1-Click Action Routing:** Recommends the best cleaning mode and jumps straight to **Clean Now** or **Manual Erase** with your image already loaded.
 
 ### 4. Video Clean Tab (`Video`)
-- **Visible + Metadata (18 Registered Video Marks):** Auto-detects and removes animated/corner watermarks across **18 AI video platforms** (*Sora 2, Google Veo, Kling AI, Seedance, Hailuo AI / MiniMax, Doubao, Dola AI, Vidu, Wan, Jimeng, Jimeng Pill, Dreamina, Qwen, Yuanbao, Baidu, RunningHub, Microsoft, Generic AI Label*) using **MI-GAN** / **big-LaMa** / **OpenCV** with **optical-flow temporal smoothing** and bundled FFmpeg.
+- **Visible + Metadata (25 Registered Video Marks):** Auto-detects and removes animated/corner watermarks across **25 AI video platforms** (*Sora 2, Google Veo, Kling AI, Runway, Luma, PixVerse, HeyGen, Sync Labs, Higgsfield, TikTok AI, Seedance, Hailuo AI / MiniMax, Doubao, Dola AI, Vidu, Wan, Jimeng, Jimeng Pill, Dreamina, Qwen, Yuanbao, Baidu, RunningHub, Microsoft, Generic AI Label*) using **MI-GAN** / **big-LaMa** / **OpenCV** with **optical-flow temporal smoothing** and bundled FFmpeg.
 - **Metadata Only:** Instant lossless remux stripping C2PA and AI container atoms from MP4, MOV, M4V, WebM, MKV, AVI, and FLV without re-encoding video frames.
 - **Deep Video Clean (GPU Regen):** Experimental 10-bit HDR & VAE/diffusion invisible video watermark regeneration (`SynthID VAE`, `Seedance`, `Wan 2.1`).
 
 ### 5. Models, Hardware & GitHub Updates Drawer (`Models`)
 - **Live Hardware Telemetry:** Displays detected GPU/NPU name, VRAM, precision (`BF16 / FP16`), active ONNX Execution Provider, and NPU acceleration status.
-- **Resilient Model Manager:** One-click download for the **~295 MB Fast Core Pack** (MI-GAN, big-LaMa, Source Classify v8) and **Deep Clean GPU Profiles**, with real-time MB/s progress, Pause/Resume, **3× automatic retry** on dropped connections, custom model storage path, and safe deletion.
+- **Resilient Model Manager:** One-click download for the **Fast Core Pack** (MI-GAN, big-LaMa, Source Classify v12) and **Deep Clean GPU Profiles**, with real-time MB/s progress, Pause/Resume, **3× automatic retry** on dropped connections, custom model storage path, and safe deletion.
 - **Built-In GitHub Updater:** Checks both `origin` (your fork) and `upstream` (`wiltodelta/remove-ai-watermarks`) with **3× exponential-backoff retry** on flaky connections, displays incoming commits, and applies safe fast-forward updates without breaking your GPU PyTorch install.
 
 ### 6. Full Upstream CLI, Python API, Audio, Text, MCP & Agent Skill
@@ -165,7 +165,7 @@ All models download on demand into `./models` (configurable in `webapp/settings.
 Powers **Quick Clean**, **Manual Erase**, **Inspect**, and **Visible Video Clean** on any CPU/GPU/NPU:
 - **big-LaMa ONNX** (~200 MB, Apache-2.0) — High-quality learned inpainting for visible watermarks & manual erase.
 - **MI-GAN ONNX** (~28 MB, MIT) — Ultra-lightweight (~0.2s/call) inpainting for memory-tight systems.
-- **Source Classify v8** (~67 MB, Apache-2.0) — 10-provider AI source & model-version classifier.
+- **Source Classify v12** (Apache-2.0) — 10-provider AI source & model-version classifier.
 
 ### 2. Deep Clean Diffusion Profiles (Invisible Watermarks)
 
@@ -219,7 +219,7 @@ remove-ai-watermarks visible image.png -o clean.png --backend lama
 remove-ai-watermarks metadata image.png --remove -o clean.png
 remove-ai-watermarks video metadata input.mp4 --remove -o clean.mp4
 
-# Clean a video (18 registered visible marks + metadata)
+# Clean a video (25 registered visible marks + metadata)
 remove-ai-watermarks video all input.mp4 -o clean.mp4
 
 # Invisible watermark regeneration (Deep Clean)

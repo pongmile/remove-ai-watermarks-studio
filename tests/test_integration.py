@@ -144,9 +144,9 @@ def test_api_draft_text_passes_validated_arguments(monkeypatch, capsys) -> None:
 def test_widget_defaults_do_not_override_the_selected_video_recipe():
     selected = operation("cli_video_invisible")
     raw = {p["name"]: p["schema"].get("default") for p in selected["parameters"]}
-    raw.update(source="source.mp4", profile="seedance-experimental")
+    raw.update(source="source.mp4", profile="seedance")
     values = integration.widget_arguments(selected, raw)
-    assert values == {"source": "source.mp4", "profile": "seedance-experimental"}
+    assert values == {"source": "source.mp4", "profile": "seedance"}
     args, _ = integration.plan_operation(selected, values)
     assert "--noise-std" not in args
     assert "--long-side" not in args
@@ -161,9 +161,15 @@ def test_missing_api_backend_names_the_extra(monkeypatch):
         integration._execute(operation("api_draft_text"), {"source": "photo.png"})
 
 
-def test_visible_detection_does_not_advertise_an_output():
-    _, output = integration.plan_operation(operation("cli_visible"), {"source": "image.png", "detect": True})
-    assert output is None
+@pytest.mark.parametrize("detect", [True, False])
+def test_visible_always_plans_a_distinct_output(tmp_path, detect):
+    source = tmp_path / "image.png"
+    _, output = integration.plan_operation(operation("cli_visible"), {"source": str(source), "detect": detect})
+    assert output == str(tmp_path / "image_clean.png")
+    with pytest.raises(ValueError, match="differ from the source"):
+        integration.plan_operation(
+            operation("cli_visible"), {"source": str(source), "output": str(source), "detect": detect}
+        )
 
 
 def test_failed_operation_never_returns_a_stale_existing_output(tmp_path, monkeypatch):

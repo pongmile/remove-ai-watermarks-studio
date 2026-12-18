@@ -10,11 +10,12 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import zip_longest
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from remove_ai_watermarks import audio
 from remove_ai_watermarks._internal import audio_io
 from remove_ai_watermarks._internal.audio_quality import audio_quality_passed, measure_fidelity, sha256_file
+from remove_ai_watermarks._internal.constants import ISOBMFF_VIDEO_EXTENSIONS
 from remove_ai_watermarks._internal.utils import staged_sibling
 
 if TYPE_CHECKING:
@@ -26,6 +27,11 @@ _CAVEATS = (
     "Only the selected audio track is processed; other tracks and video marks remain unchanged.",
     "Metadata is not intentionally stripped; container conversion can change it. "
     "Verification covers the named decoder.",
+)
+INFERRED_MULTI_TRACK_CAVEAT = (
+    "The audio vendor was inferred from the whole video, which does not say which of its several audio tracks "
+    "is watermarked. Tracks without a locally detected mark were copied unchanged and stay unverified; "
+    "select tracks explicitly to process them."
 )
 _PCM_CAVEAT = "The selected track is stored as uncompressed float PCM, which can increase file size."
 
@@ -70,6 +76,78 @@ class VideoAudioMultiStreamResult:
     quality_passed: bool | None = None
 
 
+class VideoStreamProbeError(ValueError):
+    """Raised when ffprobe cannot read video container streams."""
+
+
+def _repair_isobmff_aac_priming_elst(
+    path: Path,
+    *,
+    stream_index: int,
+    start: Fraction,
+    expected_count: int,
+    sample_rate: int,
+    priming_samples: int,
+) -> bool:
+    """Repair FFmpeg movenc 2-entry elst when positive -itsoffset omits AAC priming media_time."""
+    import struct
+
+    from remove_ai_watermarks._internal.isobmff import iter_file_boxes
+
+    file_size = path.stat().st_size
+    with path.open("r+b") as fh:
+        moov_box = next(
+            ((p, e) for _s, e, bt, p in iter_file_boxes(fh, 0, file_size) if bt == b"moov"),
+            None,
+        )
+        if moov_box is None:
+            return False
+        moov_pay, moov_end = moov_box
+        mvhd_ts = 0
+        traks: list[tuple[int, int]] = []
+        for _cs, c_end, c_type, c_pay in iter_file_boxes(fh, moov_pay, moov_end):
+            if c_type == b"mvhd" and c_end - c_pay >= 16:
+                fh.seek(c_pay)
+                hdr = fh.read(24)
+                mvhd_ts = struct.unpack(">I", hdr[20:24] if hdr[0] == 1 else hdr[12:16])[0]
+            elif c_type == b"trak":
+                traks.append((c_pay, c_end))
+        if mvhd_ts <= 0 or stream_index >= len(traks):
+            return False
+        t_pay, t_end = traks[stream_index]
+        edts_box = next(((p, e) for _s, e, bt, p in iter_file_boxes(fh, t_pay, t_end) if bt == b"edts"), None)
+        if edts_box is None:
+            return False
+        elst_box = next(
+            ((p, e) for _s, e, bt, p in iter_file_boxes(fh, *edts_box) if bt == b"elst"),
+            None,
+        )
+        if elst_box is None:
+            return False
+        elst_pay, elst_end = elst_box
+        if elst_end - elst_pay < 32:
+            return False
+        fh.seek(elst_pay)
+        elst_hdr = fh.read(8)
+        elst_ver = elst_hdr[0]
+        if elst_ver not in (0, 1) or struct.unpack(">I", elst_hdr[4:8])[0] != 2:
+            return False
+        fmt, entry_size = (">QqHH", 20) if elst_ver == 1 else (">IiHH", 12)
+        if elst_end - elst_pay < 8 + 2 * entry_size:
+            return False
+        raw = fh.read(2 * entry_size)
+        _d0, mt0, r0a, r0b = struct.unpack(fmt, raw[:entry_size])
+        _d1, mt1, r1a, r1b = struct.unpack(fmt, raw[entry_size : 2 * entry_size])
+        if mt0 != -1 or mt1 != 0:
+            return False
+        empty_dur = round(start * mvhd_ts)
+        media_dur = round(Fraction(expected_count, sample_rate) * mvhd_ts)
+        fh.seek(elst_pay + 8)
+        fh.write(struct.pack(fmt, empty_dur, -1, r0a, r0b))
+        fh.write(struct.pack(fmt, media_dur, priming_samples, r1a, r1b))
+        return True
+
+
 def _streams(source: Path) -> list[dict[str, Any]]:
     command = [
         audio_io.require_tool("ffprobe"),
@@ -91,10 +169,10 @@ def _streams(source: Path) -> list[dict[str, Any]]:
         result.stderr,
     )
     if result.returncode:
-        raise ValueError(f"Cannot inspect video streams: {result.stderr.strip()}")
+        raise VideoStreamProbeError(f"Cannot inspect video streams: {result.stderr.strip()}")
     streams: list[dict[str, Any]] = json.loads(result.stdout)["streams"]
     if not any(s.get("codec_type") == "video" for s in streams):
-        raise ValueError("Source has no video stream")
+        raise VideoStreamProbeError("Source has no video stream")
     return streams
 
 
@@ -243,6 +321,18 @@ def _verify_audio_trimming(source: Path, output: Path, index: int) -> None:
         after.close()
 
 
+def _video_audio_container_spec(suffix: str) -> tuple[bool, str]:
+    """Validate a video-audio container suffix and return ``(lossy, codec_label)``."""
+    from remove_ai_watermarks._internal.constants import VIDEO_EXTENSIONS
+
+    ext = suffix.lower()
+    if ext not in VIDEO_EXTENSIONS:
+        raise ValueError("Audio-only video output must be MKV, MOV, MP4, M4V, WebM, AVI, or FLV")
+    lossy = ext in {".mp4", ".m4v", ".webm", ".flv"}
+    codec_label = "Opus" if ext == ".webm" else ("AAC" if lossy else "PCM")
+    return lossy, codec_label
+
+
 def remove_video_audio(
     source: str | Path,
     output: str | Path,
@@ -253,7 +343,7 @@ def remove_video_audio(
     method: audio.AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: audio.AudioScheme = "audioseal",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: audio.AudioDevice = "auto",
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
@@ -273,13 +363,10 @@ def remove_video_audio(
     """
     source, output = Path(source).expanduser().resolve(), Path(output).expanduser()
     out_ext = output.suffix.lower()
-    if out_ext not in {".mkv", ".mov", ".mp4", ".m4v", ".webm"}:
-        raise ValueError("Audio-only video output must be MKV, MOV, MP4, M4V, or WebM")
-    lossy = out_ext in {".mp4", ".m4v", ".webm"}
-    codec_label = "Opus/Vorbis" if out_ext == ".webm" else "AAC"
+    lossy, codec_label = _video_audio_container_spec(out_ext)
     caveats = (
         *_CAVEATS,
-        f"The selected track uses lossy {codec_label} with a target bitrate of 192 kbps; "
+        f"The selected track uses lossy {codec_label} (160k mono / 256k stereo+); "
         "verification and fidelity cover the delivered decoded audio."
         if lossy
         else _PCM_CAVEAT,
@@ -313,6 +400,8 @@ def remove_video_audio(
         before = replace(before, metadata_markers=dict(_metadata_markers))
     if method == "auto":
         profiles = audio.adaptive_auto_profiles(scheme, before, vendor=explicit_vendor)
+    if audio.should_auto_scrub_audio(before, method=method, explicit_vendor=explicit_vendor):
+        eff_allow_unverified = True
     eff_unverified = force or eff_allow_unverified
     if not (eff_unverified or allow_positive) and before.watermark_status != "detected":
         first = profiles[0]
@@ -385,10 +474,7 @@ def remove_video_audio(
                         flags = "+".join(k for k, v in s.get("disposition", {}).items() if v) or "0"
                         command.extend([f"-disposition:{s['index']}", flags])
                         command.extend([f"-map_metadata:s:{s['index']}", f"0:s:{s['index']}"])
-                    webm_audio_codec = (
-                        "libopus" if info.sample_rate in {8000, 12000, 16000, 24000, 48000} else "libvorbis"
-                    )
-                    target_audio_codec = webm_audio_codec if out_ext == ".webm" else ("aac" if lossy else "pcm_f32le")
+                    target_audio_codec = "libopus" if out_ext == ".webm" else ("aac" if lossy else "pcm_f32le")
                     command.extend(
                         [
                             "-c",
@@ -405,7 +491,8 @@ def remove_video_audio(
                         ]
                     )
                     if lossy:
-                        command[-1:-1] = [f"-b:{info.index}", "192k"]
+                        aac_bitrate = "160k" if info.channels == 1 else "256k"
+                        command[-1:-1] = [f"-b:{info.index}", aac_bitrate]
                     with tempfile.TemporaryFile(mode="w+b") as stderr:
                         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)  # noqa: S603
                         try:
@@ -424,10 +511,43 @@ def remove_video_audio(
                         ):
                             raise RuntimeError("Audio processing changed stream language or disposition")
                     output_tick = Fraction(delivered_streams[info.index]["time_base"])
-                    delivered_start, delivered_count = _timeline(staged, info.index, info.sample_rate, output_tick)
-                    if count != delivered_count or abs(start - delivered_start) > output_tick:
+                    delivered_rate = int(delivered_streams[info.index]["sample_rate"])
+                    delivered_start, delivered_count = _timeline(staged, info.index, delivered_rate, output_tick)
+                    if (
+                        out_ext in ISOBMFF_VIDEO_EXTENSIONS
+                        and target_audio_codec == "aac"
+                        and start > 0
+                        and 0 < (delivered_count - count) <= 4096
+                        and _repair_isobmff_aac_priming_elst(
+                            staged,
+                            stream_index=info.index,
+                            start=start,
+                            expected_count=count,
+                            sample_rate=delivered_rate,
+                            priming_samples=delivered_count - count,
+                        )
+                    ):
+                        delivered_start, delivered_count = _timeline(staged, info.index, delivered_rate, output_tick)
+                    start_tolerance = output_tick
+                    if target_audio_codec == "libopus":
+                        expected_count = round(count * delivered_rate / info.sample_rate)
+                        count_slack = max(2, delivered_rate // 100)
+                        bad_count = abs(delivered_count - expected_count) > count_slack
+                    elif out_ext == ".flv" and target_audio_codec == "aac":
+                        bad_count = abs(delivered_count - count) > 4096
+                        start_tolerance = max(output_tick, Fraction(2048, delivered_rate))
+                    else:
+                        bad_count = count != delivered_count
+                    if bad_count or abs(start - delivered_start) > start_tolerance:
                         raise RuntimeError("Mux changed the selected audio timeline")
-                    after = audio.identify_audio(staged, check_invisible=verify, stream=stream, scheme=scheme)
+                    after_kwargs: dict[str, Any] = {
+                        "check_invisible": verify,
+                        "stream": stream,
+                        "scheme": scheme,
+                    }
+                    if audio.accepts_kwarg(audio.identify_audio, "_stop_on_detected"):
+                        after_kwargs["_stop_on_detected"] = not attempt_positive
+                    after = audio.identify_audio(staged, **after_kwargs)
                     verified = audio.verification_outcome(before, after)
                     fidelity = measure_fidelity(source, info, staged, stream=stream)
                     quality_ok = audio_quality_passed(fidelity, lossy=lossy)
@@ -479,7 +599,7 @@ def remove_video_audio(
     raise last
 
 
-def _resolve_selected_ordinals(streams: Sequence[int] | None, count: int) -> list[int]:
+def resolve_selected_ordinals(streams: Sequence[int] | None, count: int) -> list[int]:
     """Normalize and bounds-check zero-based audio stream ordinals."""
     ordinals = list(range(count)) if streams is None else sorted({int(o) for o in streams})
     for ordinal in ordinals:
@@ -496,13 +616,14 @@ def preflight_video_audio_workload(
     method: audio.AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: audio.AudioScheme = "auto",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: audio.AudioDevice = "auto",
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
     vendor: audio.AudioVendor | None = None,
     streams: Sequence[int] | None = None,
     _metadata_markers: dict[str, str] | None = None,
+    _container_streams: list[dict[str, Any]] | None = None,
 ) -> tuple[audio.AudioProvenanceReport, ...]:
     """Validate audio dependencies, layout, and bounded-track limits before visual processing."""
     _ = allow_quality_override
@@ -519,13 +640,13 @@ def preflight_video_audio_workload(
         allow_unverified=eff_allow_unverified,
         vendor=vendor,
     )
-    container_streams = stream_inventory(source_path)
+    container_streams = _container_streams if _container_streams is not None else stream_inventory(source_path)
     if [s["index"] for s in container_streams] != list(range(len(container_streams))):
         raise ValueError("Video stream indices must be contiguous")
     audio_streams = [s for s in container_streams if s.get("codec_type") == "audio"]
     if not audio_streams:
         return ()
-    selected_ordinals = _resolve_selected_ordinals(streams, len(audio_streams))
+    selected_ordinals = resolve_selected_ordinals(streams, len(audio_streams))
     audio.resolve_audio_profiles(
         method=method,
         scheme=scheme,
@@ -565,34 +686,40 @@ def preflight_video_audio_workload(
             audio.validate_audio_stream_for_profile(info, target_profile)
         return ()
     for ordinal in range(len(audio_streams)):
+        id_kwargs: dict[str, Any] = {"check_invisible": verify, "stream": ordinal, "scheme": scheme}
+        if _metadata_markers is not None and audio.accepts_kwarg(audio.identify_audio, "_metadata_markers"):
+            id_kwargs["_metadata_markers"] = _metadata_markers
         try:
-            rep = audio.identify_audio(
-                source_path,
-                check_invisible=verify,
-                stream=ordinal,
-                scheme=scheme,
-            )
-            if _metadata_markers and not rep.metadata_markers:
-                rep = replace(rep, metadata_markers=dict(_metadata_markers))
-            inspected.append(rep)
+            rep = audio.identify_audio(source_path, **id_kwargs)
         except Exception:
+            # Delivery inspects every track too, so the failure surfaces here. An unsupported
+            # layout of a track that would be processed is the clearer reason.
             if eff_unverified and ordinal in selected_set:
                 info = _preflight_stream_info(source_path, audio_streams, ordinal)
                 synth_rep = audio.AudioProvenanceReport(
                     source_path, "", info, _preflight_markers(), "unverified", (), ()
                 )
-                fallback_profile = (
+                audio.validate_audio_stream_for_profile(
+                    info,
                     audio.adaptive_auto_profiles(scheme, synth_rep, vendor=explicit_vendor)[0]
                     if method == "auto"
-                    else method
+                    else method,
                 )
-                audio.require_audio_profile_runtime(fallback_profile)
-                audio.validate_audio_stream_for_profile(info, fallback_profile)
-                continue
             raise
+        if _metadata_markers and not rep.metadata_markers:
+            rep = replace(rep, metadata_markers=dict(_metadata_markers))
+        inspected.append(rep)
         if ordinal not in selected_set:
             continue
-        if not (eff_unverified or allow_positive) and rep.watermark_status != "detected":
+        if not (
+            eff_unverified
+            or allow_positive
+            or rep.watermark_status == "detected"
+            or (
+                (streams is not None or len(audio_streams) == 1)
+                and audio.should_auto_scrub_audio(rep, method=method, explicit_vendor=explicit_vendor)
+            )
+        ):
             continue
         selected = audio.adaptive_auto_profiles(scheme, rep, vendor=explicit_vendor)[0] if method == "auto" else method
         audio.require_audio_profile_runtime(selected)
@@ -632,7 +759,7 @@ def remove_video_audio_all_streams(
     method: audio.AudioMethod = "auto",
     bandwidth_kbps: float = 24.0,
     scheme: audio.AudioScheme = "auto",
-    vocoder_device: Literal["cpu", "mps", "cuda"] = "cpu",
+    vocoder_device: audio.AudioDevice = "auto",
     allow_unverified: bool = False,
     allow_positive: bool = False,
     allow_quality_override: bool = False,
@@ -640,11 +767,11 @@ def remove_video_audio_all_streams(
     streams: Sequence[int] | None = None,
     _befores: Sequence[audio.AudioProvenanceReport] | None = None,
     _metadata_markers: dict[str, str] | None = None,
+    _container_streams: list[dict[str, Any]] | None = None,
 ) -> VideoAudioMultiStreamResult:
     """Inspect and clean every watermarked audio track while preserving video and clean tracks."""
     source_path, output_path = Path(source).expanduser().resolve(), Path(output).expanduser()
-    if output_path.suffix.lower() not in {".mkv", ".mov", ".mp4", ".m4v", ".webm"}:
-        raise ValueError("Audio-only video output must be MKV, MOV, MP4, M4V, or WebM")
+    lossy, codec_label = _video_audio_container_spec(output_path.suffix)
     if output_path.resolve() == source_path or (output_path.exists() and output_path.samefile(source_path)):
         raise ValueError("Video output must differ from the source")
     explicit_vendor = audio.normalize_audio_vendor(vendor)
@@ -659,23 +786,13 @@ def remove_video_audio_all_streams(
         allow_unverified=eff_allow_unverified,
         vendor=vendor,
     )
-    container_streams = _streams(source_path)
+    container_streams = _container_streams if _container_streams is not None else _streams(source_path)
     if [s["index"] for s in container_streams] != list(range(len(container_streams))):
         raise ValueError("Video stream indices must be contiguous")
     audio_global_indices = [int(s["index"]) for s in container_streams if s.get("codec_type") == "audio"]
     if not audio_global_indices:
         raise ValueError("Source has no audio stream")
-    selected_set = set(_resolve_selected_ordinals(streams, len(audio_global_indices)))
-    lossy = output_path.suffix.lower() in {".mp4", ".m4v", ".webm"}
-    caveats = (
-        "All source-positive audio tracks are processed; clean tracks and video marks remain unchanged.",
-        "Metadata is not intentionally stripped; container conversion can change it. "
-        "Verification covers the named decoder.",
-        "Processed tracks use lossy AAC with a target bitrate of 192 kbps; "
-        "verification and fidelity cover the delivered decoded audio."
-        if lossy
-        else "Processed tracks are stored as uncompressed float PCM, which can increase file size.",
-    )
+    selected_set = set(resolve_selected_ordinals(streams, len(audio_global_indices)))
     source_sha = sha256_file(source_path)
     if _befores is not None and len(_befores) == len(audio_global_indices):
         befores = [replace(rep, source=source_path, sha256=source_sha) for rep in _befores]
@@ -696,11 +813,37 @@ def remove_video_audio_all_streams(
         ]
     eff_unverified = force or eff_allow_unverified
     eff_positive = force or allow_positive
+    auto_scrub = {
+        ordinal
+        for ordinal, rep in enumerate(befores)
+        if audio.should_auto_scrub_audio(rep, method=method, explicit_vendor=explicit_vendor)
+    }
+    # Container provenance cannot say which of several unselected tracks carries the mark.
+    ambiguous_tracks = streams is None and len(befores) > 1
+    eligible_auto_scrub: set[int] = set() if ambiguous_tracks else auto_scrub
     to_process = [
         ordinal
         for ordinal, rep in enumerate(befores)
-        if ordinal in selected_set and (eff_unverified or eff_positive or rep.watermark_status == "detected")
+        if ordinal in selected_set
+        and (eff_unverified or eff_positive or rep.watermark_status == "detected" or ordinal in eligible_auto_scrub)
     ]
+    if eff_unverified or eff_positive or eligible_auto_scrub:
+        scope_caveat = (
+            "Every selected audio track is processed, including tracks without a detected watermark; "
+            "other tracks and video marks remain unchanged."
+        )
+    else:
+        scope_caveat = "All source-positive audio tracks are processed; clean tracks and video marks remain unchanged."
+    caveats = (
+        scope_caveat,
+        "Metadata is not intentionally stripped; container conversion can change it. "
+        "Verification covers the named decoder.",
+        f"Processed tracks use lossy {codec_label} with a target bitrate of 192 kbps; "
+        "verification and fidelity cover the delivered decoded audio."
+        if lossy
+        else "Processed tracks are stored as uncompressed float PCM, which can increase file size.",
+        *((INFERRED_MULTI_TRACK_CAVEAT,) if auto_scrub - set(to_process) and ambiguous_tracks else ()),
+    )
     if not to_process:
         first = profiles[0]
         skipped_items = tuple(
@@ -844,7 +987,7 @@ def remove_video_audio_all_streams(
                 verified=verified,
                 quality_ok=q_ok,
                 force=force,
-                allow_unverified=allow_unverified,
+                allow_unverified=eff_allow_unverified or ordinal in auto_scrub,
                 allow_positive=allow_positive,
                 allow_quality_override=allow_quality_override,
             )

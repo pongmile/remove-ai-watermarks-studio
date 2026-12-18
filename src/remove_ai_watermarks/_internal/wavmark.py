@@ -47,6 +47,11 @@ class WavMarkReading:
     def detected(self) -> bool:
         return self.payload is not None
 
+    @property
+    def assessable(self) -> bool:
+        """Every reading of this receiver is evidence, positive or negative."""
+        return True
+
 
 @dataclass(frozen=True)
 class WavMarkSignatureReading:
@@ -63,6 +68,11 @@ class WavMarkSignatureReading:
     def detected(self) -> bool:
         """Apply the fixed, multiple-comparison-corrected signature criterion."""
         return self.adjusted_binomial_tail < SIGNATURE_TAIL_THRESHOLD
+
+    @property
+    def assessable(self) -> bool:
+        """Every reading of this receiver is evidence, positive or negative."""
+        return True
 
 
 def import_failure() -> Exception | None:
@@ -111,6 +121,11 @@ def load_model() -> object:
     wavmark = import_module("wavmark")
 
     return wavmark.load_model(str(checkpoint_path()))
+
+
+def clear_model_cache() -> None:
+    """Release the cached WavMark model."""
+    load_model.cache_clear()
 
 
 def _samples(samples: object, minimum: int) -> NDArray[Any]:
@@ -163,8 +178,8 @@ def read(model: Any, samples: object) -> WavMarkReading:
     device = next(model.parameters()).device
     locations: list[int] = []
     messages: list[NDArray[Any]] = []
-    for offset in range(0, len(starts), 10):
-        points = starts[offset : offset + 10]
+    for offset in range(0, len(starts), 64):
+        points = starts[offset : offset + 64]
         batch = np.stack([array[start : start + SAMPLE_RATE] for start in points])
         with torch.inference_mode():
             raw = model.decode(torch.from_numpy(batch).to(device)).detach().cpu().numpy()

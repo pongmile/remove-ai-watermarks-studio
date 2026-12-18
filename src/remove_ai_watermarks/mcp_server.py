@@ -28,7 +28,6 @@ from typing import IO, Any, cast
 from remove_ai_watermarks import __version__
 from remove_ai_watermarks._internal.constants import (
     ALL_PRESETS,
-    AUDIO_BANDWIDTHS_KBPS,
     AUDIO_EXTENSIONS,
     AUDIO_METHODS,
     AUDIO_SCHEMES,
@@ -39,7 +38,7 @@ from remove_ai_watermarks._internal.constants import (
     VIDEO_MESSAGE_METHODS,
     VIDEO_MESSAGE_SCHEMES,
 )
-from remove_ai_watermarks.integration import input_schema, plan_operation, run_operation
+from remove_ai_watermarks.integration import input_schema, plan_operation, require_distinct_output, run_operation
 from remove_ai_watermarks.text import TEXT_EXTENSIONS
 from remove_ai_watermarks.video import VIDEO_EXTENSIONS
 
@@ -162,28 +161,31 @@ for _name, _description, _options in (
     ),
     (
         "audio_invisible",
-        "Process one audio track to WAV, FLAC, MP3, M4A, OGG, or Opus. Default publication requires "
+        "Process one audio track to WAV, FLAC, MP3, M4A, OGG, OGA, Opus, AAC, or MKA. Default publication requires "
         "a compatible source positive under the requested models and a fully negative saved output. "
         "Force permits explicitly unverified results.",
         {},
     ),
     (
         "video_audio",
-        "Process one selected audio track (or all source-positive tracks with all_streams=true) inside a video, "
-        "copying other encoded streams. Outputs MKV/MOV with float PCM or MP4 with selected-track AAC "
-        "(target 192 kbps). "
+        "Process one selected audio track (stream=N) or all source-positive tracks (when stream is omitted) inside a "
+        "video, copying other encoded streams. Outputs MKV/MOV/AVI with float PCM, MP4/M4V/FLV with AAC "
+        "(target 192 kbps), or WebM with Opus. "
         "Visual marks and untouched audio tracks remain unchanged. "
         "Default publication requires compatible source-positive and final-mux-negative checks "
         "for the requested models.",
-        {"all_streams": {"type": "boolean", "default": False}},
+        {},
     ),
 ):
+    _stream_spec: dict[str, Any] = (
+        {"type": "integer", "minimum": 0} if _name == "video_audio" else {"type": "integer", "minimum": 0, "default": 0}
+    )
     _options = {
         **_options,
         "scheme": {
             "type": "string",
             "enum": list(AUDIO_SCHEMES),
-            "default": AUDIO_SCHEMES[0],
+            "default": "auto",
         },
     }
     if _name != "audio_identify":
@@ -192,17 +194,12 @@ for _name, _description, _options in (
             "output": {"type": "string"},
             "force": {"type": "boolean", "default": False},
             "allow_unverified": {"type": "boolean", "default": False},
-            "allow_positive": {"type": "boolean", "default": False},
-            "allow_quality_override": {"type": "boolean", "default": False},
             "verify": {"type": "boolean", "default": True},
             "method": {
                 "type": "string",
                 "enum": list(AUDIO_METHODS),
                 "default": AUDIO_METHODS[0],
-                "description": (
-                    "SNAC, Mimi, FocalCodec, DAC, and BigVGAN are explicit full-track neural-codec profiles, "
-                    "not SynthID decoders."
-                ),
+                "description": ("DAC and SNAC are explicit 44.1 kHz neural-codec profiles, not SynthID decoders."),
             },
             "vocoder_device": {
                 "type": "string",
@@ -213,11 +210,6 @@ for _name, _description, _options in (
                 "type": "string",
                 "enum": list(AUDIO_VENDORS),
                 "default": AUDIO_VENDORS[0],
-            },
-            "bandwidth": {
-                "type": "integer",
-                "enum": list(AUDIO_BANDWIDTHS_KBPS),
-                "default": AUDIO_BANDWIDTHS_KBPS[-1],
             },
         }
     TOOLS.append(
@@ -230,7 +222,7 @@ for _name, _description, _options in (
                 "additionalProperties": False,
                 "properties": {
                     "path": {"type": "string"},
-                    "stream": {"type": "integer", "minimum": 0, "default": 0},
+                    "stream": _stream_spec,
                     **_options,
                 },
             },
@@ -282,7 +274,7 @@ for _action in ("identify", "remove"):
         {
             "name": f"video_message_{_action}",
             "description": (
-                "Experimental known-message correlation under pinned public VideoSeal, "
+                "Known-message correlation under pinned public VideoSeal, "
                 "PixelSeal, or ChunkySeal models. "
                 "Requires an independently known encoder message. Does not identify AI origin or unknown marks. "
             )
@@ -387,9 +379,10 @@ def _identify_command(values: dict[str, Any]) -> tuple[list[str], str | None]:
 
 
 def _require_distinct_output(source: Path, output: str, *, message: str) -> None:
-    out_path = Path(output)
-    if out_path.resolve() == source.resolve() or (out_path.exists() and source.exists() and out_path.samefile(source)):
-        raise ToolInputError(message)
+    try:
+        require_distinct_output(source, output, message=message)
+    except ValueError as exc:
+        raise ToolInputError(str(exc)) from exc
 
 
 def _remove_command(values: dict[str, Any]) -> tuple[list[str], str | None]:
@@ -420,8 +413,7 @@ def _batch_command(values: dict[str, Any]) -> tuple[list[str], str | None]:
     directory = values["directory"]
     resolved = Path(directory).resolve()
     output_dir = values.get("output_dir") or str(resolved.with_name(resolved.name + "_clean"))
-    if Path(output_dir).resolve() == resolved:
-        raise ToolInputError("'output_dir' must differ from the input directory")
+    _require_distinct_output(resolved, output_dir, message="'output_dir' must differ from the input directory")
     preset = values.get("preset")
     if preset is not None:
         if values["media"] in {"video", "audio"}:
@@ -456,13 +448,8 @@ def _validate_output_and_verify_flags(
     flags = ["-o", output]
     if values["force"]:
         flags.append("--force")
-    if allow_audio_permissions:
-        if allow_unverified:
-            flags.append("--allow-unverified")
-        if values.get("allow_positive"):
-            flags.append("--allow-positive")
-        if values.get("allow_quality_override"):
-            flags.append("--allow-quality-override")
+    if allow_audio_permissions and allow_unverified:
+        flags.append("--allow-unverified")
     if not values["verify"]:
         flags.append("--no-verify")
     return flags
@@ -472,7 +459,9 @@ def _audio_command(values: dict[str, Any], *, video: bool = False) -> tuple[list
     source = Path(values["path"])
     identify = "check_invisible" in values
     prefix = ["video", "audio"] if video else ["audio", "identify" if identify else "invisible"]
-    command = [*prefix, "--json", "--stream", str(values["stream"])]
+    command = [*prefix, "--json"]
+    if "stream" in values:
+        command.extend(["--stream", str(values["stream"])])
     output = None
     if identify:
         if not values["check_invisible"]:
@@ -483,15 +472,11 @@ def _audio_command(values: dict[str, Any], *, video: bool = False) -> tuple[list
         command.extend(_validate_output_and_verify_flags(source, output, values, allow_audio_permissions=True))
         if values["method"] != AUDIO_METHODS[0]:
             command.extend(["--method", values["method"]])
-        if values["bandwidth"] != AUDIO_BANDWIDTHS_KBPS[-1]:
-            command.extend(["--bandwidth", str(values["bandwidth"])])
         if values["vocoder_device"] != AUDIO_VOCODER_DEVICES[0]:
             command.extend(["--vocoder-device", values["vocoder_device"]])
         if values.get("vendor", AUDIO_VENDORS[0]) != AUDIO_VENDORS[0]:
             command.extend(["--vendor", values["vendor"]])
-    if values.get("all_streams"):
-        command.append("--all-streams")
-    if values["scheme"] != AUDIO_SCHEMES[0]:
+    if values["scheme"] != "auto":
         command.extend(["--scheme", values["scheme"]])
     return [*command, "--", values["path"]], output
 

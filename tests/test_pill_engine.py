@@ -58,6 +58,18 @@ class TestPillDetect:
     def test_small_image_no_fire(self) -> None:
         assert not PillEngine().detect(np.full((40, 40, 3), 150, np.uint8)).detected
 
+    def test_corroborated_provenance_relaxes_borderline_pill_only_when_confirmed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        eng = PillEngine(include_label=False)
+        monkeypatch.setattr(eng, "_match", lambda _img: (0.20, (20, 20, 160, 80)))
+        frame = np.full((800, 600, 3), 140, np.uint8)
+        strict, relaxed = eng.detect_both(frame)
+        assert not strict.detected
+        assert relaxed.detected
+        assert not eng.detect(frame, provenance=False).detected
+        assert eng.detect(frame, provenance=True).detected
+
 
 def _textured_frame(w: int = 300, h: int = 400, bg: int = 150) -> np.ndarray:
     """Flat frame with a high-frequency checkerboard over the top-left footprint,
@@ -137,9 +149,11 @@ class TestPillGate:
 
         def fake_detect(self: KnownMark, image: object, *, provenance: bool = False) -> MarkDetection:
             calls.append(self.key)
-            return MarkDetection(
-                self.key, labels.get(self.key, self.key), "loc", self.key in keys, 0.6, (10, 10, 40, 40)
-            )
+            # Each mark sits in its own corner, as real pills and wordmarks do: the
+            # arbiter keeps only one mark per overlapping region.
+            x = 10 + 50 * sorted(labels).index(self.key) if self.key in labels else 200
+            label = labels.get(self.key, self.key)
+            return MarkDetection(self.key, label, "loc", self.key in keys, 0.6, (x, 10, 40, 40))
 
         def fake_detect_both(self: KnownMark, image: object) -> tuple[MarkDetection, MarkDetection]:
             d = fake_detect(self, image)

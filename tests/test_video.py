@@ -1284,6 +1284,13 @@ class TestVideoProvenanceApi:
             "baidu",
             "runninghub",
             "microsoft",
+            "pixverse",
+            "luma",
+            "heygen",
+            "sync_labs",
+            "tiktok_ai",
+            "runway",
+            "higgsfield",
             "generic_ai_label",
             "kling",
         )
@@ -1343,6 +1350,28 @@ class TestVideoMetadataCli:
 
 
 class TestVideoProvenanceCli:
+    @pytest.mark.parametrize("check_public", [False, True])
+    def test_public_watermark_status_keeps_seedance_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check_public: bool
+    ) -> None:
+        from remove_ai_watermarks.video_messages import VideoWatermarkPresenceReport
+
+        source = tmp_path / "source.mp4"
+        source.write_bytes(_MP4_FTYP)
+        public_result = VideoWatermarkPresenceReport(source, "", "videoseal", "not_detected", 1, None, None, None)
+        monkeypatch.setattr(
+            "remove_ai_watermarks.video_messages.detect_video_watermark_presence",
+            lambda *args, **kwargs: public_result,
+        )
+        args = ["video", "identify", str(source), "--no-visible"]
+        if check_public:
+            args.extend(["--invisible", "--invisible-scheme", "videoseal"])
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 0, result.output
+        expected = "videoseal=not_detected" if check_public else "not checked"
+        assert f"Public frame watermark checks: {expected}" in result.output
+        assert "Seedance, Meta Content Seal, and SynthID, remain unverified locally" in " ".join(result.output.split())
+
     @pytest.mark.parametrize(
         "algorithm",
         ["io.iscc.v0", "com.adobe.icn.dense", "com.microsoft.invismark.1", "com.adobe.flowmark.A"],
@@ -1561,14 +1590,15 @@ class TestVideoAllApi:
         from remove_ai_watermarks import video
         from remove_ai_watermarks.video import remove_video_all
 
-        source = _video_with_tc260_avi(tmp_path / "source.avi")
+        source = tmp_path / "source.wmv"
+        source.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
         monkeypatch.setattr(
             video,
             "remove_video_visible",
             lambda *_args, **_kwargs: pytest.fail("visible scan must not start"),
         )
 
-        with pytest.raises(ValueError, match="requires one of"):
+        with pytest.raises(ValueError, match="Unsupported video format"):
             remove_video_all(source, include_invisible=True)
 
 
@@ -1750,7 +1780,7 @@ class TestVideoBatchApi:
         monkeypatch.setattr(video_invisible, "load_video_vae_runtime", fake_load)
         monkeypatch.setattr(video, "remove_video_all", fake_all)
 
-        result = remove_video_batch(directory, include_invisible=True)
+        result = remove_video_batch(directory, include_invisible=True, invisible_profile="synthid")
 
         assert result.processed == 2
         assert load_calls == [("stabilityai/sd-vae-ft-mse", "auto")]
@@ -1777,7 +1807,7 @@ class TestVideoBatchApi:
 
         monkeypatch.setattr(video_invisible, "load_video_vae_runtime", fail_load)
 
-        result = remove_video_batch(directory, include_invisible=True)
+        result = remove_video_batch(directory, include_invisible=True, invisible_profile="synthid")
 
         assert result.failed == 2
         assert load_calls == 1
@@ -2002,12 +2032,13 @@ class TestVideoInvisibleApi:
 
         assert result.output == tmp_path / "source_clean.mp4"
 
-    def test_rejects_avi_regeneration(self, tmp_path: Path):
+    def test_rejects_unsupported_container_regeneration(self, tmp_path: Path):
         from remove_ai_watermarks.video import remove_video_invisible
 
-        source = _video_with_tc260_avi(tmp_path / "source.avi")
+        source = tmp_path / "source.wmv"
+        source.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
 
-        with pytest.raises(ValueError, match="requires one of"):
+        with pytest.raises(ValueError, match="Unsupported video format"):
             remove_video_invisible(source)
 
 
@@ -2501,6 +2532,64 @@ class TestVeoTemporalArbiter:
 
 
 class TestByteDanceTemporalArbiter:
+    def test_compact_capcut_pill_requires_verified_provenance_and_recurring_pixels(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from remove_ai_watermarks import video_visible
+        from remove_ai_watermarks.video import (
+            _scan_or_probe_video_marks,
+            _visible_removal_plan,
+            video_invisible_target_cohort,
+        )
+
+        asset = Path(video_visible.__file__).parent / "assets" / "capcut_alpha.png"
+        suffix = cv2.imread(str(asset), cv2.IMREAD_GRAYSCALE)[:, 250:]
+        opacity = cv2.resize(suffix, (25, 25), interpolation=cv2.INTER_AREA).astype(np.float32) / 255 * 0.25
+        background = np.full((1280, 720, 3), (128, 105, 92), dtype=np.uint8)
+        cv2.line(background, (4, 6), (49, 56), (168, 140, 117), 2)
+        marked = background.copy()
+        patch = marked[21:46, 19:44]
+        patch[:] = np.rint(patch * (1 - opacity[..., None]) + 255 * opacity[..., None]).astype(np.uint8)
+        valid = {
+            "issuer": "ByteDance",
+            "claim_generator": "CapCut/8.4.0",
+            "c2pa_integrity": "valid",
+            "c2pa_signature": "valid",
+        }
+        source = tmp_path / "portrait.mp4"
+        assert video_invisible_target_cohort(valid) is None
+        assert video_invisible_target_cohort(valid, "jimeng_pill") == "seedance"
+
+        def fake_decode(_source, detectors, **_kwargs):
+            prepared = video_visible._prepare_frame(frame)
+            hits = tuple(detectors["jimeng_pill"](frame, frame_index=i, prepared=prepared) for i in range(12))
+            return {"jimeng_pill": video_visible.VideoScan(720, 1280, 24, hits)}
+
+        monkeypatch.setattr(video_visible, "_scan_video_detectors", fake_decode)
+        frame = marked
+        for metadata, expected in (
+            (valid, True),
+            ({}, False),
+            ({**valid, "c2pa_signature": "invalid"}, False),
+            ({**valid, "claim_generator": "Dreamina/8.4.0"}, False),
+        ):
+            _, scan = _scan_or_probe_video_marks(source, ("jimeng_pill",), markers=metadata)
+            regions, padding, style = _visible_removal_plan("jimeng_pill", scan, metadata)
+            if expected:
+                assert regions == [(16, 18, 31, 31)] * 12
+                mask = video_visible._mask_for_region(
+                    frame, (16, 18, 31, 31), padding_fraction=padding, mask_style=style
+                )
+                assert np.all(mask[np.any(marked != background, axis=2)] == 255)
+                assert np.count_nonzero(mask) < 31 * 31 // 2
+            else:
+                assert all(region is None for region in regions)
+
+        frame = background
+        _, scan = _scan_or_probe_video_marks(source, ("jimeng_pill",), markers=valid)
+        regions, _, _ = _visible_removal_plan("jimeng_pill", scan, valid)
+        assert all(region is None for region in regions)
+
     _SEEDANCE_BOX = (1110, 610, 90, 66)
     _DOLA_BOX = (1160, 680, 96, 22)
 
@@ -2791,6 +2880,205 @@ class TestVideoVisibleScan:
         assert all(scan.timestamps == (0.25,) for scan in scans.values())
         assert len(prepared_ids) == 7
         assert len(set(prepared_ids)) == 1
+
+    def test_identify_only_uses_bounded_probe_and_local_verify_on_long_clips(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        from remove_ai_watermarks import video_visible
+        from remove_ai_watermarks.video_visible import FrameLocalization, scan_video_marks, stabilize_localizations
+
+        total = 400
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        opens = 0
+        decoded_indices: list[int] = []
+
+        class FakeLongCapture:
+            def __init__(self) -> None:
+                self._idx = 0
+
+            def isOpened(self) -> bool:
+                return True
+
+            def get(self, prop: int) -> float:
+                return {
+                    cv2.CAP_PROP_FRAME_WIDTH: 32.0,
+                    cv2.CAP_PROP_FRAME_HEIGHT: 32.0,
+                    cv2.CAP_PROP_FPS: 24.0,
+                    cv2.CAP_PROP_FRAME_COUNT: float(total),
+                }.get(prop, 0.0)
+
+            def grab(self) -> bool:
+                if self._idx >= total:
+                    return False
+                self._idx += 1
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray | None]:
+                if self._idx >= total:
+                    return False, None
+                decoded_indices.append(self._idx)
+                self._idx += 1
+                return True, frame.copy()
+
+            def release(self) -> None:
+                pass
+
+        def open_fake(_source: Path) -> FakeLongCapture:
+            nonlocal opens
+            opens += 1
+            return FakeLongCapture()
+
+        monkeypatch.setattr(video_visible, "open_video_capture", open_fake)
+        # 1. Clean long clip: bounded probe count (< 45 vs 100 for stride=4) and zero Pass 2.
+        monkeypatch.setattr(
+            video_visible,
+            "detect_kling_frame",
+            lambda _f, *, frame_index, prepared=None: FrameLocalization(frame_index, 0.0, None),
+        )
+        clean = scan_video_marks(tmp_path / "clean.mp4", ("kling",), collect_timestamps=False, identify_only=True)
+        assert opens == 1
+        assert len(clean["kling"].detections) == total
+        assert len(decoded_indices) <= 45
+        assert not any(stabilize_localizations("kling", clean["kling"].detections))
+
+        # 2. Opening-only 24-frame stable mark: confirmed in local Pass 2, stopping early (never scanning frame 200+).
+        opens = 0
+        decoded_indices.clear()
+        box = (4, 4, 16, 8)
+        monkeypatch.setattr(
+            video_visible,
+            "detect_kling_frame",
+            lambda _f, *, frame_index, prepared=None: (
+                FrameLocalization(frame_index, 0.72, box)
+                if frame_index < 24
+                else FrameLocalization(frame_index, 0.0, None)
+            ),
+        )
+        marked = scan_video_marks(tmp_path / "marked.mp4", ("kling",), collect_timestamps=False, identify_only=True)
+        assert opens == 2
+        assert len(decoded_indices) < 90
+        assert any(stabilize_localizations("kling", marked["kling"].detections))
+
+        # 3. Single-frame false spike on probed frame 0: local dense verification rejects it.
+        opens = 0
+        decoded_indices.clear()
+        monkeypatch.setattr(
+            video_visible,
+            "detect_kling_frame",
+            lambda _f, *, frame_index, prepared=None: (
+                FrameLocalization(frame_index, 0.72, box)
+                if frame_index == 0
+                else FrameLocalization(frame_index, 0.0, None)
+            ),
+        )
+        spike = scan_video_marks(tmp_path / "spike.mp4", ("kling",), collect_timestamps=False, identify_only=True)
+        assert opens == 2
+        assert not any(stabilize_localizations("kling", spike["kling"].detections))
+
+    def test_scan_worker_count_respects_cgroup_cpu_quota(self, monkeypatch: pytest.MonkeyPatch):
+        from remove_ai_watermarks import video_visible
+
+        monkeypatch.setattr(video_visible, "_cgroup_cpu_limit", lambda: 2)
+        assert video_visible._scan_worker_count() <= 2
+
+    def test_identify_only_lowers_dense_frame_limit_for_4k_clips(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        from remove_ai_watermarks import video_visible
+        from remove_ai_watermarks.video_visible import FrameLocalization, scan_video_marks, stabilize_localizations
+
+        assert video_visible._identify_dense_frame_limit(1920, 1080) == video_visible._IDENTIFY_DENSE_FRAME_LIMIT
+        assert (
+            video_visible._identify_dense_frame_limit(3840, 2160) == video_visible._IDENTIFY_HIGH_RES_DENSE_FRAME_LIMIT
+        )
+
+        total = 160
+        box = (4, 4, 16, 8)
+        monkeypatch.setattr(video_visible, "_prepare_frame", lambda _f: None)
+
+        def run_case(width: int, height: int) -> tuple[int, dict[str, video_visible.VideoScan]]:
+            decoded: list[int] = []
+            frame = np.broadcast_to(np.zeros((1, 1, 3), dtype=np.uint8), (height, width, 3))
+
+            class FakeCapture:
+                def __init__(self) -> None:
+                    self._idx = 0
+
+                def isOpened(self) -> bool:
+                    return True
+
+                def get(self, prop: int) -> float:
+                    return {
+                        cv2.CAP_PROP_FRAME_WIDTH: float(width),
+                        cv2.CAP_PROP_FRAME_HEIGHT: float(height),
+                        cv2.CAP_PROP_FPS: 24.0,
+                        cv2.CAP_PROP_FRAME_COUNT: float(total),
+                    }[prop]
+
+                def grab(self) -> bool:
+                    if self._idx >= total:
+                        return False
+                    self._idx += 1
+                    return True
+
+                def retrieve(self) -> tuple[bool, np.ndarray]:
+                    decoded.append(self._idx - 1)
+                    return True, frame
+
+                def read(self) -> tuple[bool, np.ndarray]:
+                    if self._idx >= total:
+                        return False, frame
+                    decoded.append(self._idx)
+                    self._idx += 1
+                    return True, frame
+
+                def release(self) -> None:
+                    pass
+
+            monkeypatch.setattr(video_visible, "open_video_capture", lambda _src: FakeCapture())
+            monkeypatch.setattr(
+                video_visible,
+                "detect_kling_frame",
+                lambda _f, *, frame_index, prepared=None: (
+                    FrameLocalization(frame_index, 0.72, box)
+                    if frame_index < 24
+                    else FrameLocalization(frame_index, 0.0, None)
+                ),
+            )
+            scans = scan_video_marks(
+                tmp_path / f"{width}x{height}.mp4",
+                ("kling",),
+                collect_timestamps=False,
+                identify_only=True,
+            )
+            return len(decoded), scans
+
+        decoded_1080, scans_1080 = run_case(1920, 1080)
+        decoded_4k, scans_4k = run_case(3840, 2160)
+        assert any(stabilize_localizations("kling", scans_1080["kling"].detections))
+        assert any(stabilize_localizations("kling", scans_4k["kling"].detections))
+        # 1080p stays in full Pass 2 (160 frames); 4K switches to bounded probe + local verify (< 90 frames).
+        assert decoded_1080 == total
+        assert decoded_4k < 90
+
+    def test_veo_pyramid_detects_relocated_diamond_on_1080p(self):
+        from remove_ai_watermarks import video_visible
+
+        frame = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        diamond_base, _ = video_visible._veo_templates()
+        # Relocate a 60x60 diamond into the free bottom-right corner outside known anchors.
+        size = 60
+        diamond = cv2.resize(diamond_base, (size, size), interpolation=cv2.INTER_AREA)
+        x, y = 1420, 820
+        alpha = (diamond.astype(np.float32) / 255.0)[..., None]
+        patch = frame[y : y + size, x : x + size].astype(np.float32)
+        frame[y : y + size, x : x + size] = np.clip(patch * (1.0 - alpha) + 240.0 * alpha, 0, 255).astype(np.uint8)
+
+        loc = video_visible.detect_veo_frame(frame, frame_index=0)
+        assert loc.region is not None
+        assert loc.confidence >= 0.70
+        assert abs(loc.region[0] - x) <= 4
+        assert abs(loc.region[1] - y) <= 4
 
 
 class TestVideoVisibleEncoding:
@@ -3844,6 +4132,15 @@ class TestYouTubeReencodedSamples:
             ),
             ({"c2pa_manifest": "store", "issuer": "xAI Grok Imagine"}, True),
             ({"c2pa_manifest": "store", "claim_generator": "Grok Imagine"}, True),
+            ({"c2pa_manifest": "store", "claim_generator": "CapCut/8.4.0 c2pa-rs/0.36.0"}, False),
+            (
+                {
+                    "c2pa_manifest": "store",
+                    "claim_generator": "CapCut/8.4.0",
+                    "source_type": "trainedAlgorithmicMedia",
+                },
+                True,
+            ),
             ({"c2pa_manifest": "store", "aigc_label": "China AIGC label (TC260)"}, True),
         ],
     )
@@ -3851,6 +4148,15 @@ class TestYouTubeReencodedSamples:
         from remove_ai_watermarks.video import _video_markers_claim_ai
 
         assert _video_markers_claim_ai(markers) is expected
+
+    def test_capcut_non_ai_c2pa_signer_does_not_trigger_seedance_regeneration(self) -> None:
+        from remove_ai_watermarks.video import video_invisible_target_cohort
+
+        neutral_capcut = {"c2pa_manifest": "store", "claim_generator": "CapCut/8.4.0 c2pa-rs/0.36.0"}
+        ai_capcut = {**neutral_capcut, "source_type": "trainedAlgorithmicMedia"}
+
+        assert video_invisible_target_cohort(neutral_capcut) is None
+        assert video_invisible_target_cohort(ai_capcut) == "seedance"
 
 
 class TestSignalDiscovery20261027VideoGaps:
@@ -3870,7 +4176,7 @@ class TestSignalDiscovery20261027VideoGaps:
                     "claim_generator": "Sync Labs sync-3",
                     "issuer": "Sync Labs",
                 },
-                "Sync Labs",
+                "sync. labs",
             ),
             (
                 {
@@ -3927,7 +4233,7 @@ class TestSignalDiscovery20261027VideoGaps:
                     "aigc_label": "China AIGC label (TC260)",
                     "aigc_producer": "00119144030008867405X210003",
                 },
-                "ByteDance Dreamina",
+                "ByteDance Jimeng AI",
             ),
             (
                 {
@@ -3946,6 +4252,14 @@ class TestSignalDiscovery20261027VideoGaps:
         from remove_ai_watermarks.video import _platform_from_video_metadata
 
         assert _platform_from_video_metadata(markers) == expected_platform
+
+    def test_jimeng_and_dreamina_keep_separate_platform_names(self):
+        from remove_ai_watermarks.video import _VISIBLE_PLATFORM
+        from remove_ai_watermarks.watermark_registry import get_mark
+
+        assert _VISIBLE_PLATFORM["dreamina"] == "ByteDance Dreamina"
+        assert _VISIBLE_PLATFORM["jimeng"] == _VISIBLE_PLATFORM["jimeng_pill"] == "ByteDance Jimeng AI"
+        assert get_mark("jimeng").platform == "ByteDance Jimeng AI (visible 即梦AI mark detected)"
 
     def test_foreign_tc260_producer_vetoes_non_matching_video_marks(self):
         from remove_ai_watermarks.video_visible import contradicts_video_provenance
@@ -4135,7 +4449,7 @@ class TestSignalDiscovery20261027VideoGaps:
 
 
 class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
-    def test_video_invisible_defaults_temporal_stabilize_and_supports_keep_fps(
+    def test_video_invisible_defaults_temporal_stabilize_and_native_fps(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -4149,31 +4463,32 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
         def fake_regenerate(_src: Path, target: Path, **kwargs: object):
             seen_kwargs.append(kwargs)
             target.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD))
-            return _regeneration_metrics(fps=30.0 if kwargs.get("fps") is None else 12.0)
+            fps_arg = kwargs.get("fps")
+            return _regeneration_metrics(fps=30.0 if fps_arg is None else float(fps_arg))
 
         monkeypatch.setattr(video_invisible, "regenerate_video_candidate", fake_regenerate)
 
         res_default = remove_video_invisible(source, tmp_path / "default_out.mp4")
         assert seen_kwargs[-1]["temporal_stabilize"] is True
-        assert seen_kwargs[-1]["fps"] == 12.0
-        assert res_default.fps == 12.0
+        assert seen_kwargs[-1]["fps"] is None
+        assert res_default.fps == 30.0
 
-        res_keep = CliRunner().invoke(
+        res_capped = CliRunner().invoke(
             main,
             [
                 "video",
                 "invisible",
                 str(source),
                 "-o",
-                str(tmp_path / "keep_fps_out.mp4"),
-                "--keep-fps",
-                "--no-temporal-stabilize",
+                str(tmp_path / "capped_fps_out.mp4"),
+                "--fps",
+                "12",
             ],
         )
-        assert res_keep.exit_code == 0, res_keep.output
-        assert seen_kwargs[-1]["fps"] is None
-        assert seen_kwargs[-1]["temporal_stabilize"] is False
-        assert "30 fps" in res_keep.output
+        assert res_capped.exit_code == 0, res_capped.output
+        assert seen_kwargs[-1]["fps"] == 12.0
+        assert seen_kwargs[-1]["temporal_stabilize"] is True
+        assert "12 fps" in res_capped.output
 
     def test_video_all_with_audio_invisible_updates_audio_status_and_processes_tracks(
         self,
@@ -4291,10 +4606,10 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
         res_silent = remove_video_all(source, out_silent, include_audio_invisible=True)
         assert res_silent.audio == VideoAudioStatus(stream_action="absent", watermark_status="unverified")
 
-        # 2. Preflight must reject unsupported 5.1 layout or >30s BigVGAN BEFORE remove_video_visible runs
+        # 2. Preflight must reject unsupported 4-channel quad layout BEFORE remove_video_visible runs
         visible_calls.clear()
         monkeypatch.undo()
-        monkeypatch.setattr(audio.audio_vocoder, "is_available", lambda: True)
+        monkeypatch.setattr(audio.audio_dac, "is_available", lambda: True)
         monkeypatch.setattr(
             video,
             "remove_video_visible",
@@ -4309,8 +4624,8 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
                     "index": 1,
                     "codec_type": "audio",
                     "sample_rate": "48000",
-                    "channels": 6,
-                    "channel_layout": "5.1(side)",
+                    "channels": 4,
+                    "channel_layout": "quad",
                     "duration": "5.0",
                 },
             ],
@@ -4320,7 +4635,7 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
                 source,
                 tmp_path / "surround_fail.mp4",
                 include_audio_invisible=True,
-                audio_method="bigvgan",
+                audio_method="dac",
                 audio_force=True,
             )
         assert visible_calls == []
@@ -4438,3 +4753,17 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
         )
         assert b_res.items[0].audio_verification_scope == ("audioseal",)
         assert b_res.items[0].audio_quality_passed is True
+
+
+def test_google_flow_music_video_is_not_recommended_synthid_cleanup(monkeypatch):
+    from remove_ai_watermarks import video
+    from remove_ai_watermarks._internal.constants import GOOGLE_FLOW_MUSIC_PLATFORM
+
+    def recipe(platform: str) -> str | None:
+        monkeypatch.setattr(video, "_platform_from_video_metadata", lambda _markers: platform)
+        return video._recommend_video_recipe(
+            markers={}, selected_mark=None, claims_ai=True, invisible_hints=(), audio_streams=()
+        )
+
+    assert "--invisible" in (recipe("Google Veo") or "")
+    assert "--invisible" not in (recipe(GOOGLE_FLOW_MUSIC_PLATFORM) or "")

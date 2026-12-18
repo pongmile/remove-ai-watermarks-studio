@@ -230,28 +230,49 @@ def _source_pcm_bit_depth(info: AudioStreamInfo) -> int | None:
     return None
 
 
+_FLAC_CONTAINERS: frozenset[str] = frozenset({".flac", ".mka"})
+
+
 def _audio_codec_args(suffix: str, info: AudioStreamInfo, *, bitexact: bool) -> list[str]:
+    from remove_ai_watermarks._internal.constants import AUDIO_OPUS_EXTENSIONS
+
     pcm_depth = None if bitexact else _source_pcm_bit_depth(info)
     if suffix == ".wav":
         wav_codec = {16: "pcm_s16le", 24: "pcm_s24le"}.get(pcm_depth or 32, "pcm_f32le")
         return ["-c:a", wav_codec, "-rf64", "never" if bitexact else "auto"]
-    if suffix == ".flac":
+    if suffix in _FLAC_CONTAINERS:
         if pcm_depth == 16:
             return ["-c:a", "flac", "-sample_fmt", "s16"]
         return ["-c:a", "flac", "-sample_fmt", "s32"]
     if suffix == ".m4a":
         return ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    if suffix == ".aac":
+        return ["-c:a", "aac", "-b:a", "192k"]
     if suffix == ".mp3":
         if info.channels not in (1, 2):
-            raise ValueError("MP3 output supports mono or stereo; use WAV, FLAC, or M4A")
+            raise ValueError("MP3 output supports mono or stereo; use WAV, FLAC, MKA, or M4A")
         if info.sample_rate not in _MP3_RATES:
-            raise ValueError(f"MP3 output does not support {info.sample_rate} Hz; use WAV, FLAC, or M4A")
+            raise ValueError(f"MP3 output does not support {info.sample_rate} Hz; use WAV, FLAC, MKA, or M4A")
         return ["-c:a", "libmp3lame", "-b:a", "256k", "-write_xing", "1"]
-    if suffix in {".ogg", ".opus"}:
+    if suffix in AUDIO_OPUS_EXTENSIONS:
         if info.channels not in (1, 2):
-            raise ValueError("Opus/Ogg output supports mono or stereo; use WAV, FLAC, or M4A")
+            raise ValueError("Opus/Ogg output supports mono or stereo; use WAV, FLAC, MKA, or M4A")
         return ["-c:a", "libopus", "-b:a", "192k"]
-    raise ValueError("Audio sample output must be WAV, FLAC, MP3, M4A, OGG, or OPUS")
+    raise ValueError("Audio sample output must be WAV, FLAC, MP3, M4A, OGG, OGA, OPUS, AAC, or MKA")
+
+
+def _repair_mpeg2_lame_delay(path: Path) -> None:
+    """Repair FFmpeg 9.1 Lavc63.24+ MPEG-2 Layer III LAME Info encoder_delay (47 -> 576)."""
+    with path.open("r+b") as handle:
+        head = bytearray(handle.read(512))
+        idx = head.find(b"Lavc")
+        if idx < 0 or idx + 24 > len(head):
+            return
+        val = int.from_bytes(head[idx + 21 : idx + 24], "big")
+        enc_delay, end_pad = val >> 12, val & 0xFFF
+        if enc_delay == 47:
+            handle.seek(idx + 21)
+            handle.write(((576 << 12) | end_pad).to_bytes(3, "big"))
 
 
 def write_audio(
@@ -316,21 +337,25 @@ def write_audio(
                     raise ValueError("Bitexact WAV exceeds the short RIFF size bound; use the default RF64 writer")
                 if not np.isfinite(frames).all():
                     raise ValueError("Audio samples must be finite")
-                if suffix == ".flac" and frames.size and (float(frames.min()) < -1 or float(frames.max()) > 1):
-                    raise ValueError("FLAC cannot preserve samples outside [-1, 1]; use floating-point WAV")
-                process.stdin.write(np.ascontiguousarray(frames).tobytes())
+                if suffix in _FLAC_CONTAINERS and frames.size and (float(frames.min()) < -1 or float(frames.max()) > 1):
+                    raise ValueError("FLAC/MKA cannot preserve samples outside [-1, 1]; use floating-point WAV")
+                process.stdin.write(np.ascontiguousarray(frames).data.cast("B"))
                 count += len(frames)
             if count == 0 or (expected_frames is not None and count != expected_frames):
                 raise ValueError(f"Audio frame count mismatch: wrote {count}, expected {expected_frames}")
             process.stdin.close()
             finish_process(process, stderr, command)
+            if suffix == ".mp3" and info.sample_rate <= 24000:
+                _repair_mpeg2_lame_delay(staged)
             delivered = probe_audio(staged)
-            expected_sr = 48000 if suffix in {".ogg", ".opus"} else info.sample_rate
+            from remove_ai_watermarks._internal.constants import AUDIO_OPUS_EXTENSIONS
+
+            expected_sr = 48000 if suffix in AUDIO_OPUS_EXTENSIONS else info.sample_rate
             if (delivered.sample_rate, delivered.channels) != (expected_sr, info.channels):
                 raise RuntimeError("Audio encoder changed the sample rate or channel count")
             if (
                 info.channel_layout
-                and suffix in {".wav", ".flac", ".m4a"}
+                and suffix in {".wav", ".flac", ".m4a", ".mka"}
                 and delivered.channel_layout != info.channel_layout
             ):
                 raise RuntimeError("Audio encoder changed the channel layout")

@@ -1,0 +1,22 @@
+{
+  "intro": "Rewrite AI-generated prose across 9 languages (EN, RU, DE, FR, ES, PT, ZH, JA, KO) into natural human cadence while preserving concrete facts, numbers, dates, and Markdown. Open Apache 2.0 weights built on Google Gemma-4-12B, with bf16, GGUF, and Apple Silicon MLX 4-bit builds.",
+  "requirements": "Python 3.10 or newer with PyTorch on a CUDA GPU or Apple Silicon Mac (32 GB+ unified memory for 12B bf16, 10 GB+ for 12B GGUF Q4_K_M / MLX 4-bit, or 8 GB+ for compact Gemma-4-E4B builds).",
+  "sections": [
+    [
+      "0.991 multilingual NLI and 18/18 exact numbers in fact-masked API mode",
+      "Trained on Google Gemma-4-12B with completion-only 9-language SFT on pre-2022 human pairs followed by fact- and Markdown-filtered structural DPO, reaching 0.991 bidirectional NLI across non-English languages and 18/18 exact numeric and list preservation in API mode with 2.6x fewer fact rejections than v7."
+    ],
+    [
+      "Stronger live GPTZero 5.0b evasion with 3x more clean factual passes",
+      "In 1-shot evaluation on 12 real-world long posts and blogs, 12B-v11 reaches 6/12 (50%) Human on live GPTZero 5.0b (up from 4/12 on v7) and 3/12 strict Human + NLI>=0.80 + exact-number passes (3x higher than v7 and #1 HF jialinyyzz/humanizer, tying abacusai/Smaug-Humanizer while preserving nearly double the exact numbers)."
+    ],
+    [
+      "bf16, GGUF, and Apple Silicon MLX 4-bit builds",
+      "Available as 12B bf16 (23.8 GiB), GGUF Q4_K_M (6.9 GiB) and Q8_0 (11.8 GiB) with bundled Ollama Modelfiles, and Apple Silicon MLX 4-bit (6.27 GiB)."
+    ],
+    [
+      "Open weights inside Remove AI Watermarks",
+      "Ships as the default local rewriter for remove-ai-watermarks text invisible (auto-selecting MLX 4-bit on Apple Silicon) and runs standalone with Transformers, MLX, Ollama, llama.cpp, or vLLM under Apache 2.0."
+    ]
+  ]
+}

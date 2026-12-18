@@ -32,6 +32,7 @@ def test_hub_ids_match_the_runtime_loader() -> None:
     assert publish.MODEL_FILE == MODEL_FILE
     assert "multi-provider-source-v6.npz" not in publish.RETIRED_FILES
     assert "multi-provider-source-v7.npz" not in publish.RETIRED_FILES
+    assert "multi-provider-source-v8.npz" not in publish.RETIRED_FILES
     assert "wiltodelta/raiw-photo-classify" in publish.RETIRED_HUB_REPOS
 
 
@@ -108,9 +109,11 @@ def test_publish_uploads_allowlist_and_deletes_retired_hub_repos(
 
     rev = publish.publish(tmp_path, token="tok", message="msg")
     assert rev == "abc123"
-    assert created == [(publish.HUB_REPO, "model", True, False)]
-    assert len(uploads) == 1
-    assert uploads[0]["allow_patterns"] == list(publish.PUBLIC_FILES)
+    expected_repos = [publish.HUB_REPO, *publish.HUB_ALIAS_REPOS]
+    assert created == [(repo, "model", True, False) for repo in expected_repos]
+    assert len(uploads) == len(expected_repos)
+    assert [u["repo_id"] for u in uploads] == expected_repos
+    assert all(u["allow_patterns"] == list(publish.PUBLIC_FILES) for u in uploads)
     assert ("wiltodelta/raiw-photo-classify", "model", True) in deleted
 
 
@@ -156,11 +159,14 @@ def test_stage_github_repo_strips_frontmatter_and_excludes_binary_weights(
 ) -> None:
     import subprocess
 
+    import yaml
+
     gh_stage = tmp_path / "gh_stage"
-    publish.stage_github_repo(gh_stage, github_release_tag="v8")
-    staged_names = sorted(path.name for path in gh_stage.iterdir())
-    assert staged_names == sorted(publish.GITHUB_TRACKED_FILES)
-    assert publish.MODEL_FILE not in staged_names
+    rc_stage_only = publish.main(["--stage-github-only", str(gh_stage), "--github-release-tag", "v8"])
+    assert rc_stage_only == 0
+    staged_rels = sorted(p.relative_to(gh_stage).as_posix() for p in gh_stage.rglob("*") if p.is_file())
+    assert staged_rels == sorted(publish.GITHUB_TRACKED_FILES)
+    assert publish.MODEL_FILE not in staged_rels
 
     readme = (gh_stage / "README.md").read_text(encoding="utf-8")
     assert not readme.startswith("---")
@@ -173,6 +179,16 @@ def test_stage_github_repo_strips_frontmatter_and_excludes_binary_weights(
     assert config["github_release_tag"] == "v8"
     assert "Apache License" in (gh_stage / "LICENSE").read_text(encoding="utf-8")
     assert "*.npz" in (gh_stage / ".gitignore").read_text(encoding="utf-8")
+
+    sync_wf = yaml.safe_load((gh_stage / publish.GITHUB_WORKFLOW_REL).read_text(encoding="utf-8"))
+    assert sync_wf["permissions"]["contents"] == "write"
+    assert {"push", "schedule", "workflow_dispatch"} <= set(sync_wf[True])
+
+    parent_wf = yaml.safe_load(
+        (publish.REPO_ROOT / ".github/workflows/publish-source-classify-hf.yml").read_text(encoding="utf-8")
+    )
+    assert {"push", "workflow_dispatch"} <= set(parent_wf[True])
+    assert "docs/source-classify-hf/**" in parent_wf[True]["push"]["paths"]
 
     # Dry-run with --target both must not spawn any external git/gh commands.
     def forbid_run(*_args: object, **_kwargs: object) -> object:
@@ -202,6 +218,50 @@ def test_stage_github_repo_strips_frontmatter_and_excludes_binary_weights(
     # Non-dry-run publish_github must reject SHA-256 mismatch before calling any external CLI.
     with pytest.raises(SystemExit, match="SHA-256 hash mismatch"):
         publish.publish_github(gh_stage, weights_path, release_tag="v8", message="msg", dry_run=False)
+
+    # SSH deploy-key mode must push over git@github.com without requiring local weights or calling `gh`.
+    called_cmds: list[list[str]] = []
+
+    def fake_ssh_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        called_cmds.append(list(cmd))
+        assert cmd[0] == "git", f"SSH deploy-key mode must not invoke {cmd[0]}"
+        env_arg = kwargs.get("env")
+        assert isinstance(env_arg, dict)
+        assert "GIT_SSH_COMMAND" in env_arg
+        assert "synthetic-ed25519-key" not in " ".join(cmd)
+        if cmd[:2] == ["git", "clone"]:
+            assert cmd[-2] == f"git@github.com:{publish.GITHUB_REPO}.git"
+            target_repo = Path(cmd[-1])
+            (target_repo / ".git").mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, "M  README.md\n", "")
+        if cmd[:2] == ["git", "rev-parse"]:
+            return subprocess.CompletedProcess(cmd, 0, "deadbeef1234567\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh_run)
+    returned_sha = publish.publish_github(
+        gh_stage,
+        None,
+        release_tag="v8",
+        message="sync",
+        deploy_key="synthetic-ed25519-key",
+        dry_run=False,
+    )
+    assert returned_sha == "deadbeef1234567"
+    assert any(c[:2] == ["git", "push"] for c in called_cmds)
+
+    # `--sync-github-checkout` must preserve `.git` while removing stale files/dirs.
+    existing_checkout = tmp_path / "checkout_sync"
+    (existing_checkout / ".git").mkdir(parents=True)
+    (existing_checkout / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (existing_checkout / "stale_dir").mkdir()
+    (existing_checkout / "stale_dir" / "old.txt").write_text("stale", encoding="utf-8")
+    assert publish.main(["--sync-github-checkout", str(existing_checkout)]) == 0
+    assert (existing_checkout / ".git" / "HEAD").is_file()
+    assert not (existing_checkout / "stale_dir").exists()
+    assert (existing_checkout / publish.GITHUB_WORKFLOW_REL).is_file()
 
 
 def test_website_content_matches_personal_website_visitor_copy_contract(tmp_path: Path) -> None:
@@ -358,3 +418,430 @@ def test_standalone_benchmark_script_summarizes_and_formats_metrics() -> None:
     assert "0.0% (0/1)" in md
     assert "Native AI Recall (`1`)" in md
     assert "Arena AI Recall (`1`)" in md
+
+
+_RELEASE_READS = {("gh", "release", "view")}
+
+
+def _reject_writes(monkeypatch: pytest.MonkeyPatch, stdout: str, returncode: int) -> list[tuple[str, ...]]:
+    import subprocess
+
+    seen: list[tuple[str, ...]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        key = tuple(command[:3])
+        seen.append(key)
+        assert key in _RELEASE_READS, f"dry run executed a write: {key}"
+        return subprocess.CompletedProcess(command, returncode, stdout, "")
+
+    def no_download(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("dry run downloaded weights")
+
+    monkeypatch.setattr(publish, "_run_checked", run)
+    monkeypatch.setattr(publish, "_download_verified_weights_for_release", no_download)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "planned"),
+    [
+        ("", 1, {"create"}),
+        ('{"assets": [], "body": "old", "isPrerelease": true, "name": "old"}', 0, {"edit", "upload"}),
+    ],
+)
+def test_ensure_release_dry_run_only_reads(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stdout: str, returncode: int, planned: set[str]
+) -> None:
+    seen = _reject_writes(monkeypatch, stdout, returncode)
+    with caplog.at_level("INFO"):
+        assert publish.main(["--ensure-github-release", "--dry-run"]) == 0
+    assert seen == [("gh", "release", "view")]
+    logged = re.findall(r"dry-run: gh release (\w+)", caplog.text)
+    assert set(logged) == planned
+
+
+def test_sync_checkout_dry_run_changes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _reject_writes(monkeypatch, "", 1)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "mine.txt").write_text("keep", encoding="utf-8")
+    missing = tmp_path / "absent"
+
+    assert publish.main(["--sync-github-checkout", str(checkout), "--dry-run"]) == 0
+    assert publish.main(["--sync-github-checkout", str(missing), "--dry-run"]) == 0
+
+    assert [path.name for path in checkout.iterdir()] == ["mine.txt"]
+    assert not missing.exists()
+
+
+def test_single_purpose_modes_cannot_be_combined(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        publish.main(["--ensure-github-release", "--sync-github-checkout", str(tmp_path), "--dry-run"])
+    assert exit_info.value.code == 2
+
+
+def test_staged_github_repo_runs_standalone_without_remove_ai_watermarks(tmp_path: Path) -> None:
+    import subprocess
+    import tomllib
+
+    import yaml
+
+    gh_stage = tmp_path / "gh_stage"
+    publish.stage_github_repo(gh_stage, github_release_tag="v10")
+
+    pyproject = tomllib.loads((gh_stage / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["name"] == "raiw-source-classify"
+    assert pyproject["project"]["license"] == "Apache-2.0"
+    assert all("remove-ai-watermarks" not in dep for dep in pyproject["project"]["dependencies"])
+    assert "raiw-source-classify" in pyproject["project"]["scripts"]
+    assert "raiw-source-classify-server" in pyproject["project"]["scripts"]
+
+    docker_wf = yaml.safe_load((gh_stage / ".github/workflows/docker.yml").read_text(encoding="utf-8"))
+    assert docker_wf["permissions"]["packages"] == "write"
+    assert "raiw-source-classify-server" in (gh_stage / "Dockerfile").read_text(encoding="utf-8")
+
+    pypi_wf = yaml.safe_load((gh_stage / ".github/workflows/pypi.yml").read_text(encoding="utf-8"))
+    assert pypi_wf["permissions"]["id-token"] == "write"
+    assert any("uv publish" in str(step.get("run", "")) for step in pypi_wf["jobs"]["publish"]["steps"])
+
+    replicate_wf = yaml.safe_load((gh_stage / ".github/workflows/replicate.yml").read_text(encoding="utf-8"))
+    replicate_on = replicate_wf.get("on", replicate_wf.get(True))
+    assert replicate_on["release"]["types"] == ["published"]
+    assert any(
+        "cog push r8.im/wiltodelta/ai-image-detector" in str(step.get("run", ""))
+        for step in replicate_wf["jobs"]["cog-push"]["steps"]
+    )
+
+    # Every staged Python file inside raiw_source_classify must be free of remove_ai_watermarks imports.
+    for py_file in (gh_stage / "raiw_source_classify").rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(?:from|import)\s+remove_ai_watermarks\b", text, re.MULTILINE), str(py_file)
+
+    # Verify standalone import, ModelHubMixin API, and HTTP server in a fresh interpreter with
+    # remove_ai_watermarks explicitly blocked from import.
+    probe = """
+import io, json, sys, threading, urllib.request
+from pathlib import Path
+from PIL import Image
+
+class _BlockRAIW:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "remove_ai_watermarks" or fullname.startswith("remove_ai_watermarks."):
+            raise ImportError("remove_ai_watermarks is intentionally blocked in standalone mode")
+        return None
+
+sys.meta_path.insert(0, _BlockRAIW())
+sys.path.insert(0, sys.argv[1])
+
+import raiw_source_classify as rsc
+from raiw_source_classify import SourceClassifier, server
+
+assert hasattr(SourceClassifier, "from_pretrained")
+assert rsc.MODEL_FILE.endswith(".npz")
+assert len(rsc.ALL_PROVIDER_CLASSES) == 10
+
+# Exercise the 512-d physics feature stack with remove_ai_watermarks blocked.
+import numpy as np
+from raiw_source_classify._internal.source_features_v4 import extract_v4_features
+sample_img = Image.fromarray(np.random.default_rng(0).integers(0, 256, (256, 256, 3), dtype=np.uint8), mode="RGB")
+feats = extract_v4_features(sample_img)
+assert feats is not None and feats.shape == (rsc.FEATURE_DIM_V4,)
+
+# Stub classify_source on the server to test both raw, multipart, heatmap, batch, and CLI paths.
+fake = rsc.SourceClassification(
+    label="unknown",
+    confidence=0.99,
+    margins={},
+    thresholds={},
+    reason="abstained",
+    version_subfamily=None,
+    fine_subfamily=None,
+    pooled_scores={},
+    synthetic_detected=False,
+    synthetic_probability=0.01,
+)
+fake_hm = rsc.SourceClassification(
+    label="openai",
+    confidence=0.95,
+    margins={},
+    thresholds={},
+    reason="classified",
+    version_subfamily="openai:gpt_image_1_5",
+    fine_subfamily=None,
+    pooled_scores={},
+    synthetic_detected=True,
+    synthetic_probability=0.98,
+    patch_heatmap=[[0.9]],
+    suspicious_regions=[{"x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5, "score": 0.9, "mean_score": 0.9}],
+)
+def _stub_classify(img, weights_path=None, return_heatmap=False):
+    return fake_hm if return_heatmap else fake
+
+
+rsc.source_classify.classify_source = _stub_classify
+rsc.classify_source = rsc.source_classify.classify_source
+rsc.resolve_weights_path = lambda weights_path=None: Path(sys.argv[1]) / "pyproject.toml"
+SourceClassifier.classify = lambda self, img, *, return_heatmap=False: fake_hm if return_heatmap else fake
+
+# Verify examples exist and compile cleanly.
+for rel in ("examples/filter_hf_dataset.py", "examples/fiftyone_tagger.py"):
+    ex_path = Path(sys.argv[1]) / rel
+    assert ex_path.is_file(), f"missing {rel}"
+    compile(ex_path.read_text(encoding="utf-8"), str(ex_path), "exec")
+
+# Verify classify_batch and CLI scan --recursive --workers --out (.jsonl and .csv).
+import tempfile
+from raiw_source_classify import cli as rsc_cli
+
+with tempfile.TemporaryDirectory() as td:
+    td_path = Path(td)
+    sub = td_path / "nested"
+    sub.mkdir()
+    img1 = td_path / "a.png"
+    img2 = sub / "b.png"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img1)
+    Image.new("RGB", (64, 64), (40, 50, 60)).save(img2)
+
+    clf = SourceClassifier()
+    batch = clf.classify_batch([img1, img2], max_workers=2, return_heatmap=True)
+    assert len(batch) == 2
+    assert all(r.patch_heatmap == [[0.9]] for r in batch)
+
+    out_jsonl = td_path / "report.jsonl"
+    rc = rsc_cli.main(["scan", str(td_path), "--recursive", "--workers", "2", "--heatmap", "--out", str(out_jsonl)])
+    assert rc == 0
+    lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert all("patch_heatmap" in row and "suspicious_regions" in row for row in lines)
+
+    out_csv = td_path / "report.csv"
+    rc_csv = rsc_cli.main(["scan", str(td_path), "--recursive", "--only-synthetic", "--heatmap", "--out", str(out_csv)])
+    assert rc_csv == 0
+    assert len(out_csv.read_text(encoding="utf-8").splitlines()) == 3
+
+srv = server.create_server("127.0.0.1", 0)
+port = srv.server_address[1]
+thread = threading.Thread(target=srv.serve_forever, daemon=True)
+thread.start()
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+        health = json.loads(resp.read().decode("utf-8"))
+        assert health["status"] == "ok"
+        assert health["watermark_truth"] == "unknown"
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (120, 130, 140)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/classify",
+        data=png_bytes,
+        headers={"Content-Type": "image/png"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        raw_out = json.loads(resp.read().decode("utf-8"))
+        assert raw_out["label"] == "unknown"
+        assert raw_out["synthetic_detected"] is False
+        assert "patch_heatmap" not in raw_out
+
+    hm_req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/classify?heatmap=true",
+        data=png_bytes,
+        headers={"Content-Type": "image/png"},
+        method="POST",
+    )
+    with urllib.request.urlopen(hm_req, timeout=5) as resp:
+        hm_out = json.loads(resp.read().decode("utf-8"))
+        assert hm_out["patch_heatmap"] == [[0.9]]
+        assert len(hm_out["suspicious_regions"]) == 1
+
+    boundary = "----raiwtestboundary"
+    mp_body = (
+        f"--{boundary}\\r\\n"
+        'Content-Disposition: form-data; name="file"; filename="test.png"\\r\\n'
+        "Content-Type: image/png\\r\\n\\r\\n"
+    ).encode("utf-8") + png_bytes + f"\\r\\n--{boundary}--\\r\\n".encode("utf-8")
+    mp_req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/classify",
+        data=mp_body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(mp_req, timeout=5) as resp:
+        mp_out = json.loads(resp.read().decode("utf-8"))
+        assert mp_out["label"] == "unknown"
+        assert mp_out["watermark_truth"] == "unknown"
+finally:
+    srv.shutdown()
+    srv.server_close()
+"""
+    proc = subprocess.run(  # noqa: S603 - runs current python with constant test probe
+        [sys.executable, "-B", "-c", probe, str(gh_stage)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"standalone probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_staged_hf_bundle_loads_with_transformers_pipeline_and_preserves_pixels(
+    tmp_path: Path,
+) -> None:
+    import types
+
+    pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from PIL import Image
+
+    src = tmp_path / "weights"
+    src.mkdir()
+    (src / publish.MODEL_FILE).write_bytes(b"weights")
+    stage = tmp_path / "hf_stage"
+    publish.stage_release(stage, src)
+
+    config_json = json.loads((stage / publish.CONFIG_FILE).read_text(encoding="utf-8"))
+    assert config_json["library_name"] == "transformers"
+    assert config_json["runtime"] == "onnxruntime"
+    assert set(config_json["auto_map"]) == {
+        "AutoConfig",
+        "AutoImageProcessor",
+        "AutoModelForImageClassification",
+    }
+    assert config_json["id2label"] == {"0": "human", "1": "ai"}
+
+    cfg = transformers.AutoConfig.from_pretrained(str(stage), trust_remote_code=True)
+    assert cfg.model_type == "raiw-source-classify"
+    assert cfg.artifact_file == publish.MODEL_FILE
+
+    detector = transformers.pipeline(
+        "image-classification",
+        model=str(stage),
+        trust_remote_code=True,
+    )
+    model = detector.model
+    assert model.weights_path == stage / publish.MODEL_FILE
+
+    seen: list[tuple[tuple[int, int], tuple[int, int, int], Path | None]] = []
+
+    def fake_classify(image: Image.Image, *, weights_path: Path | None = None) -> object:
+        px = image.getpixel((0, 0))
+        seen.append((image.size, (int(px[0]), int(px[1]), int(px[2])), weights_path))
+        return types.SimpleNamespace(
+            label="openai",
+            version_subfamily="openai:gpt_image_1_5",
+            synthetic_detected=True,
+            synthetic_probability=0.9125,
+        )
+
+    modeling_mod = sys.modules[model.__class__.__module__]
+    orig_loader = modeling_mod._load_classify_fn
+    modeling_mod._load_classify_fn = lambda: fake_classify
+    try:
+        img = Image.new("RGB", (73, 41), (12, 34, 56))
+        preds = detector(img)
+        by_label = {item["label"]: item["score"] for item in preds}
+        assert by_label["ai"] == pytest.approx(0.9125, abs=1e-5)
+        assert by_label["human"] == pytest.approx(0.0875, abs=1e-5)
+        assert seen == [((73, 41), (12, 34, 56), stage / publish.MODEL_FILE)]
+
+        full = model.classify_source(img)
+        assert full.label == "openai"
+        assert full.version_subfamily == "openai:gpt_image_1_5"
+    finally:
+        modeling_mod._load_classify_fn = orig_loader
+
+
+def test_staged_github_repo_includes_valid_replicate_cog_files(tmp_path: Path) -> None:
+    import ast
+
+    import yaml
+
+    gh_stage = tmp_path / "gh_stage"
+    publish.stage_github_repo(gh_stage)
+
+    cog_cfg = yaml.safe_load((gh_stage / "cog.yaml").read_text(encoding="utf-8"))
+    assert cog_cfg["predict"] == "predict.py:Predictor"
+    assert cog_cfg["build"]["gpu"] is False
+
+    tree = ast.parse((gh_stage / "predict.py").read_text(encoding="utf-8"))
+    predictor_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Predictor")
+    methods = {node.name for node in predictor_cls.body if isinstance(node, ast.FunctionDef)}
+    assert {"setup", "predict"} <= methods
+
+
+def test_source_classify_release_surfaces_stay_aligned_with_standalone_version() -> None:
+    import tomllib
+
+    import yaml
+
+    pyproject = tomllib.loads((publish.GITHUB_TEMPLATE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(pyproject["project"]["version"])
+    space_reqs = (publish.REPO_ROOT / "docs" / "source-classify-space" / "requirements.txt").read_text(encoding="utf-8")
+    assert f"raiw-source-classify>={version}" in space_reqs
+
+    init_src = (publish.GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "__init__.py").read_text(encoding="utf-8")
+    assert '_package_version("raiw-source-classify")' in init_src
+    assert f'__version__ = "{version}"' in init_src
+
+    fo_yml = (publish.GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "fiftyone.yml").read_text(encoding="utf-8")
+    fo_meta = yaml.safe_load(fo_yml)
+    assert str(fo_meta["version"]) == version
+    assert "classify_ai_image_source" in fo_meta["operators"]
+
+    action_meta = yaml.safe_load((publish.GITHUB_TEMPLATE_DIR / "action.yml").read_text(encoding="utf-8"))
+    assert len(str(action_meta["description"])) < 125
+    assert action_meta["runs"]["using"] == "composite"
+    assert {"paths", "fail-on-ai", "json-output"} <= set(action_meta["inputs"])
+    assert {"scanned-count", "ai-count"} <= set(action_meta["outputs"])
+
+    lb_js = (publish.REPO_ROOT / "docs" / "ai-image-detector-leaderboard" / "app.js").read_text(encoding="utf-8")
+    assert "buildBadgeMarkdown" in lb_js
+    assert "copy-badge-btn" in lb_js
+
+    bench_jsonl = (publish.REPO_ROOT / "docs" / "ai-image-detector-bench-dataset" / "data" / "slices.jsonl").read_text(
+        encoding="utf-8"
+    )
+    bench_rows = [json.loads(line) for line in bench_jsonl.splitlines() if line.strip()]
+    assert len(bench_rows) == 12
+    assert sum(int(row["limit"]) for row in bench_rows) == 578
+    bench_py = (publish.CARD_DIR / "benchmark.py").read_text(encoding="utf-8")
+    for row in bench_rows:
+        assert row["dataset_id"] in bench_py
+        assert row["revision"] in bench_py
+    card_md = (publish.CARD_DIR / "README.md").read_text(encoding="utf-8")
+    assert "wiltodelta/ai-image-detector-false-positives-bench" in card_md
+
+    for drift_path in (
+        publish.CARD_DIR / "demo.ipynb",
+        publish.REPO_ROOT / "docs" / "source-classify-space" / "README.md",
+        publish.REPO_ROOT / "docs" / "source-classify-space" / "app.py",
+    ):
+        text = drift_path.read_text(encoding="utf-8")
+        assert not re.search(r"multi-provider-source-v\d+", text), f"Hardcoded version tag in {drift_path}"
+        assert not re.search(r"\b\d+\.\d+\s*MB\b", text), f"Hardcoded exact MB size in {drift_path}"
+
+    for wf_name in ("pypi.yml", "replicate.yml"):
+        raw = (publish.GITHUB_TEMPLATE_DIR / wf_name).read_text(encoding="utf-8")
+        wf = yaml.safe_load(raw)
+        assert isinstance(wf, dict)
+        triggers = wf.get("on", wf.get(True))
+        assert isinstance(triggers, dict), f"{wf_name} must declare workflow triggers"
+        assert "push" in triggers, f"{wf_name} must trigger on push to main"
+        assert "main" in triggers["push"]["branches"]
+        if wf_name == "pypi.yml":
+            assert "pypi.org/pypi/raiw-source-classify/" in raw
+
+
+def test_benchmark_card_png_matches_metrics_and_leaderboard(tmp_path: Path) -> None:
+    from PIL import Image
+
+    import scripts.render_source_classify_benchmark_card as card
+
+    assert card.verify_benchmark_card() == []
+
+    stale_png = tmp_path / "stale-card.png"
+    Image.new("RGB", (16, 16), (0, 0, 0)).save(stale_png, format="PNG")
+    errors = card.verify_benchmark_card(png_path=stale_png)
+    assert any(card.PNG_META_TAG in err for err in errors)
+    assert any(card.PNG_META_CARD_DIGEST in err for err in errors)
